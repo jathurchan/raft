@@ -554,6 +554,7 @@ func TestSnapshot_Persist_StorageFails(t *testing.T) {
 	}
 
 	sm.logMgr.(*mockLogManager).entries[10] = types.LogEntry{Index: 10, Term: 1}
+	sm.logMgr.(*mockLogManager).lastIndex = 10
 	mockStore.setFailure("SaveSnapshot", fmt.Errorf("save failed"))
 
 	sm.Tick(context.Background())
@@ -1044,18 +1045,12 @@ func TestSnapshotManager_Stop(t *testing.T) {
 		wg.Add(2)           // Add 2 to the WaitGroup counter
 
 		go func() {
-			defer func() { // Ensure atomic counter is decremented even if panics
-				wg.Done()
-				opsCounter.Add(-1)
-			}()
-
-			defer func() {
-				wg.Done()
-				opsCounter.Add(-1)
-			}()
+			time.Sleep(5 * time.Millisecond)
+			wg.Done()
+			opsCounter.Add(-1)
+			wg.Done()
+			opsCounter.Add(-1)
 		}()
-
-		time.Sleep(1 * time.Millisecond)
 
 		sm.Stop()
 
@@ -1264,5 +1259,43 @@ func TestRaftSnapshot_HandleInstall_Chunks(t *testing.T) {
 
 		testutil.AssertErrorIs(t, err, applier.restoreErr)
 		testutil.AssertEqual(t, types.Index(0), sm.lastSnapshotIndex)
+	})
+}
+
+func TestRaftSnapshot_HandleInstall_RejectsShutdownAndStale(t *testing.T) {
+	t.Run("rejects during shutdown", func(t *testing.T) {
+		sm, _, _, _, _ := setupSnapshotManager(t)
+		sm.isShutdown.Store(true)
+
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{Term: 1})
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+	})
+
+	t.Run("rejects stale term", func(t *testing.T) {
+		sm, _, stateMgr, _, _ := setupSnapshotManager(t)
+		stateMgr.currentTerm = 5
+
+		reply, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term:     3,
+			LeaderID: "leader1",
+		})
+		testutil.AssertNoError(t, err)
+		testutil.AssertEqual(t, types.Term(5), reply.Term)
+	})
+
+	t.Run("ignores duplicate snapshot at same index and term", func(t *testing.T) {
+		sm, _, stateMgr, _, _ := setupSnapshotManager(t)
+		stateMgr.currentTerm = 5
+		sm.lastSnapshotIndex = 10
+		sm.lastSnapshotTerm = 5
+
+		reply, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term:              5,
+			LeaderID:          "leader1",
+			LastIncludedIndex: 10,
+			LastIncludedTerm:  5,
+		})
+		testutil.AssertNoError(t, err)
+		testutil.AssertEqual(t, types.Term(5), reply.Term)
 	})
 }

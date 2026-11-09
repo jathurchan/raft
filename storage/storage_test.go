@@ -1445,11 +1445,11 @@ func TestMetricsEnabled(t *testing.T) {
 
 			deps.snapshotReader.readFunc = func(ctx context.Context) (types.SnapshotMetadata, []byte, error) {
 				return types.SnapshotMetadata{
-						LastIncludedIndex: 1,
-						LastIncludedTerm:  1,
-					}, []byte(
-						"snap-data",
-					), nil
+					LastIncludedIndex: 1,
+					LastIncludedTerm:  1,
+				}, []byte(
+					"snap-data",
+				), nil
 			}
 
 			deps.logRewriter.rewriteFunc = func(ctx context.Context, entries []types.LogEntry) ([]types.IndexOffsetPair, error) {
@@ -2847,4 +2847,44 @@ func TestGetEntriesViaScan(t *testing.T) {
 		testutil.AssertEqual(t, uint64(1), s.metrics.readOps.Load())
 		testutil.AssertEqual(t, uint64(1), s.metrics.readEntries.Load())
 	})
+}
+
+func TestFileStorage_LoadState_CorruptedData(t *testing.T) {
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableMetrics = true
+	s, _ := newTestStorageBuilder(t).
+		WithOptions(opts).
+		WithDeps(func(deps *mockStorageDependencies) {
+			deps.fs.ReadFileFunc = func(name string) ([]byte, error) {
+				return []byte("invalid-json"), nil
+			}
+			deps.serializer.unmarshalStateFunc = func(data []byte) (types.PersistentState, error) {
+				return types.PersistentState{}, errors.New("decode failed")
+			}
+		}).
+		Build()
+
+	_, err := s.LoadState(context.Background())
+	testutil.AssertError(t, err)
+	testutil.AssertErrorIs(t, err, ErrCorruptedState)
+}
+
+func TestFileStorage_SaveState_IOError(t *testing.T) {
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableMetrics = true
+	s, _ := newTestStorageBuilder(t).
+		WithOptions(opts).
+		WithDeps(func(deps *mockStorageDependencies) {
+			deps.serializer.marshalStateFunc = func(state types.PersistentState) ([]byte, error) {
+				return []byte("state"), nil
+			}
+			deps.fs.WriteMaybeAtomicFunc = func(path string, data []byte, perm os.FileMode, atomic bool) error {
+				return errors.New("write failed")
+			}
+		}).
+		Build()
+
+	err := s.SaveState(context.Background(), types.PersistentState{CurrentTerm: 1})
+	testutil.AssertError(t, err)
+	testutil.AssertErrorIs(t, err, ErrStorageIO)
 }

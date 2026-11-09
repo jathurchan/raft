@@ -171,6 +171,32 @@ func TestRaft_RaftNode_Start(t *testing.T) {
 			t.Errorf("Expected shutdown error, got %v", err)
 		}
 	})
+
+	t.Run("start when network manager is nil", func(t *testing.T) {
+		r, _, _, _, _, _, _, _ := createTestRaftNode(t)
+		r.networkMgr = nil
+
+		err := r.Start()
+		if err == nil || !strings.Contains(err.Error(), "network manager must be set") {
+			t.Errorf("Expected network manager must be set error, got %v", err)
+		}
+	})
+
+	t.Run("set network manager once and twice", func(t *testing.T) {
+		r, _, _, _, _, _, networkMgr, _ := createTestRaftNode(t)
+		r.networkMgr = nil
+
+		r.SetNetworkManager(networkMgr)
+		if r.networkMgr != networkMgr {
+			t.Errorf("Expected networkMgr to be set")
+		}
+
+		otherMgr := newMockNetworkManager()
+		r.SetNetworkManager(otherMgr)
+		if r.networkMgr != networkMgr {
+			t.Errorf("Expected second SetNetworkManager call to be ignored")
+		}
+	})
 }
 
 func TestRaft_RaftNode_Stop(t *testing.T) {
@@ -455,6 +481,22 @@ func TestRaftNode_Propose(t *testing.T) {
 		}
 	})
 
+	t.Run("propose generic error", func(t *testing.T) {
+		r, _, _, _, _, replicationMgr, _, _ := createTestRaftNode(t)
+
+		replicationMgr.proposeFunc = func(ctx context.Context, command []byte) (types.Index, types.Term, bool, error) {
+			return 0, 0, true, errors.New("storage failure")
+		}
+
+		_, _, isLeader, err := r.Propose(context.Background(), []byte("cmd"))
+		if err == nil || !strings.Contains(err.Error(), "storage failure") {
+			t.Errorf("Expected storage failure error, got %v", err)
+		}
+		if !isLeader {
+			t.Errorf("Expected isLeader true, got false")
+		}
+	})
+
 	t.Run("propose when shutdown", func(t *testing.T) {
 		r, _, _, _, _, _, _, _ := createTestRaftNode(t)
 
@@ -509,6 +551,19 @@ func TestRaft_RaftNode_ReadIndex(t *testing.T) {
 		}
 		if !errors.Is(err, ErrNotLeader) {
 			t.Errorf("Expected ErrNotLeader, got %v", err)
+		}
+	})
+
+	t.Run("read index generic error", func(t *testing.T) {
+		r, _, _, _, _, replicationMgr, _, _ := createTestRaftNode(t)
+
+		replicationMgr.verifyLeadershipAndGetCommitIndexFunc = func(ctx context.Context) (types.Index, error) {
+			return 0, errors.New("quorum timeout")
+		}
+
+		_, err := r.ReadIndex(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "quorum timeout") {
+			t.Errorf("Expected quorum timeout error, got %v", err)
 		}
 	})
 
@@ -775,6 +830,20 @@ func TestRaft_RaftNode_RPCHandlers(t *testing.T) {
 		}
 	})
 
+	t.Run("request vote denied", func(t *testing.T) {
+		r, _, _, electionMgr, _, _, _, _ := createTestRaftNode(t)
+		electionMgr.handleRequestVoteResult = &types.RequestVoteReply{Term: 5, VoteGranted: false}
+
+		args := &types.RequestVoteArgs{Term: 5, CandidateID: "node2"}
+		reply, err := r.RequestVote(context.Background(), args)
+		if err != nil {
+			t.Errorf("Expected no error, got %v", err)
+		}
+		if reply.VoteGranted {
+			t.Errorf("Expected VoteGranted false, got true")
+		}
+	})
+
 	t.Run("request vote with error", func(t *testing.T) {
 		r, _, _, electionMgr, _, _, _, _ := createTestRaftNode(t)
 		expectedErr := errors.New("vote error")
@@ -869,6 +938,21 @@ func TestRaft_RaftNode_RPCHandlers(t *testing.T) {
 		}
 		if reply.Term != stateMgr.currentTerm {
 			t.Errorf("Expected term %d, got %d", stateMgr.currentTerm, reply.Term)
+		}
+		if reply.Success {
+			t.Errorf("Expected Success false, got true")
+		}
+	})
+
+	t.Run("append entries rejected", func(t *testing.T) {
+		r, stateMgr, _, _, _, replicationMgr, _, _ := createTestRaftNode(t)
+		replicationMgr.handleAppendEntriesResult = &types.AppendEntriesReply{Term: 5, Success: false}
+		stateMgr.currentTerm = 5
+
+		args := &types.AppendEntriesArgs{Term: 4, LeaderID: "node2"}
+		reply, err := r.AppendEntries(context.Background(), args)
+		if err != nil {
+			t.Errorf("Expected no error, got %v", err)
 		}
 		if reply.Success {
 			t.Errorf("Expected Success false, got true")
