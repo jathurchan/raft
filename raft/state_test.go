@@ -158,6 +158,19 @@ func TestNewStateManager_InvalidDeps(t *testing.T) {
 				Storage:        nil,
 			},
 		},
+		{
+			name: "nil clock",
+			deps: StateManagerDeps{
+				ID:             testNodeID,
+				Mu:             &sync.RWMutex{},
+				IsShutdown:     &atomic.Bool{},
+				LeaderChangeCh: make(chan types.NodeID, 1),
+				Logger:         logger.NewNoOpLogger(),
+				Metrics:        newMockMetrics(),
+				Storage:        newMockStorage(),
+				Clock:          nil,
+			},
+		},
 	}
 
 	for _, tt := range tests {
