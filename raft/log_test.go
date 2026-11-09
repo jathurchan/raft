@@ -1698,3 +1698,41 @@ func TestRaftLog_LogManager_StateConsistency(t *testing.T) {
 		}
 	}
 }
+
+func TestRaftLog_RestoreFromSnapshot_ValidationAndShutdown(t *testing.T) {
+	ctx := context.Background()
+	lm, store, _ := setupLogManager(t)
+	entries := prepareTestEntries(1, 5, 1)
+	if err := lm.AppendEntries(ctx, entries); err != nil {
+		t.Fatalf("AppendEntries failed: %v", err)
+	}
+
+	// Invalid index 0
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 0, LastIncludedTerm: 1}); err == nil {
+		t.Fatal("Expected error for LastIncludedIndex == 0")
+	}
+
+	// Invalid term 0
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 3, LastIncludedTerm: 0}); err == nil {
+		t.Fatal("Expected error for LastIncludedTerm == 0")
+	}
+
+	// Inconsistent log state: currentLastIndex (5) > LastIncludedIndex (2), but currentFirstIndex (1) != 3
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); err == nil {
+		t.Fatal("Expected error for inconsistent log state after snapshot")
+	}
+
+	// Consistent log state: truncate prefix to 3 first, then restore at index 2
+	if err := store.TruncateLogPrefix(ctx, 3); err != nil {
+		t.Fatalf("TruncateLogPrefix failed: %v", err)
+	}
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); err != nil {
+		t.Fatalf("Expected successful RestoreFromSnapshot, got %v", err)
+	}
+
+	// Shutdown check
+	lm.isShutdown.Store(true)
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("Expected ErrShuttingDown, got %v", err)
+	}
+}

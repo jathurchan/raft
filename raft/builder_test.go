@@ -384,3 +384,24 @@ func TestRaftNodeBuilder_BuildWithTimeoutDefaults(t *testing.T) {
 		t.Error("Expected non-nil Raft instance")
 	}
 }
+
+func TestRaftNodeBuilder_BuildFailures(t *testing.T) {
+	t.Run("ValidationError", func(t *testing.T) {
+		builder := NewRaftBuilder()
+		if _, err := builder.Build(); err == nil {
+			t.Fatal("Expected validation error for empty builder")
+		}
+	})
+
+	t.Run("ReplicationManagerInitError", func(t *testing.T) {
+		builder := NewRaftBuilder().
+			WithConfig(Config{ID: "node1"}). // Empty Peers -> quorum == 0 -> ReplicationManager error
+			WithApplier(&mockApplier{}).
+			WithLogger(logger.NewNoOpLogger()).
+			WithStorage(&mockStorage{})
+
+		if _, err := builder.Build(); err == nil {
+			t.Fatal("Expected error when Peers map is empty")
+		}
+	})
+}
