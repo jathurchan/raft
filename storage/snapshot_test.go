@@ -1129,3 +1129,120 @@ func TestFileStorage_CompactionRetainsRecentEntries(t *testing.T) {
 	testutil.AssertNoError(t, st.SaveSnapshot(ctx, meta, []byte("state")))
 	testutil.AssertEqual(t, types.Index(5), st.FirstLogIndex())
 }
+
+func TestSaveSnapshot_CrashAfterMetadataCommitOverwritingOldSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := newDiskStorage(t, dir)
+
+	meta1 := types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 1}
+	testutil.AssertNoError(t, st.SaveSnapshot(ctx, meta1, []byte("snap-10")))
+	testutil.AssertNoError(t, st.Close())
+
+	// Simulate a crash during snapshot #2 (index 20) right after snapshot_meta.json
+	// was renamed and OnMetadataCommitted wrote the marker, leaving snapshot.dat
+	// as the old snap-10 and snapshot.dat.tmp as the new snap-20.
+	fs := newFileSystem()
+	ser := newJsonSerializer()
+	rs := newRecoveryService(fs, ser, logger.NewNoOpLogger(), dir, normalMode, nil, nil, NewSystemInfo())
+	meta2 := types.SnapshotMetadata{LastIncludedIndex: 20, LastIncludedTerm: 2}
+	testutil.AssertNoError(t, rs.CreateSnapshotRecoveryMarker(meta2))
+	testutil.AssertNoError(t, rs.UpdateSnapshotMarkerStatus("meta_committed"))
+
+	writer := newSnapshotWriter(fs, ser, logger.NewNoOpLogger(), dir, nil, false, 0).(*defaultSnapshotWriter)
+	meta2Bytes, err := ser.MarshalSnapshotMetadata(meta2)
+	testutil.RequireNoError(t, err)
+	testutil.RequireNoError(t, fs.WriteFile(fs.Path(dir, snapshotMetaFilename), meta2Bytes, ownRWOthR))
+	testutil.RequireNoError(t, writer.writeSnapshotData(ctx, fs.TempPath(fs.Path(dir, snapshotDataFilename)), []byte("snap-20")))
+
+	// Reopen should finish committing snap-20 and delete snapshot.marker.
+	reopened := newDiskStorage(t, dir)
+	defer func() { _ = reopened.Close() }()
+
+	gotMeta, gotData, err := reopened.LoadSnapshot(ctx)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, meta2, gotMeta)
+	testutil.AssertEqual(t, []byte("snap-20"), gotData)
+
+	markerExists, err := fs.Exists(fs.Path(dir, snapshotMarkerFilename))
+	testutil.RequireNoError(t, err)
+	testutil.AssertFalse(t, markerExists, "snapshot.marker must be removed after recovery")
+}
+
+func TestSaveSnapshot_CrashBeforeMarkerUpdateStillCompletesDataCommit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := newDiskStorage(t, dir)
+
+	meta1 := types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 1}
+	testutil.AssertNoError(t, st.SaveSnapshot(ctx, meta1, []byte("snap-10")))
+	testutil.AssertNoError(t, st.Close())
+
+	// Crash right after tmpMeta -> finalMeta rename, before snapshot.marker was updated.
+	fs := newFileSystem()
+	ser := newJsonSerializer()
+	rs := newRecoveryService(fs, ser, logger.NewNoOpLogger(), dir, normalMode, nil, nil, NewSystemInfo())
+	meta2 := types.SnapshotMetadata{LastIncludedIndex: 20, LastIncludedTerm: 2}
+	testutil.AssertNoError(t, rs.CreateSnapshotRecoveryMarker(meta2))
+
+	writer := newSnapshotWriter(fs, ser, logger.NewNoOpLogger(), dir, nil, false, 0).(*defaultSnapshotWriter)
+	meta2Bytes, err := ser.MarshalSnapshotMetadata(meta2)
+	testutil.RequireNoError(t, err)
+	testutil.RequireNoError(t, fs.WriteFile(fs.Path(dir, snapshotMetaFilename), meta2Bytes, ownRWOthR))
+	testutil.RequireNoError(t, writer.writeSnapshotData(ctx, fs.TempPath(fs.Path(dir, snapshotDataFilename)), []byte("snap-20")))
+
+	reopened := newDiskStorage(t, dir)
+	defer func() { _ = reopened.Close() }()
+
+	gotMeta, gotData, err := reopened.LoadSnapshot(ctx)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, meta2, gotMeta)
+	testutil.AssertEqual(t, []byte("snap-20"), gotData)
+
+	markerExists, err := fs.Exists(fs.Path(dir, snapshotMarkerFilename))
+	testutil.RequireNoError(t, err)
+	testutil.AssertFalse(t, markerExists, "snapshot.marker must be removed after recovery")
+}
+
+func TestSnapshotReader_DetectsMetadataDataMismatchOrBitRot(t *testing.T) {
+	ctx := context.Background()
+	fs := newFileSystem()
+	ser := newJsonSerializer()
+	log := logger.NewNoOpLogger()
+
+	t.Run("MetadataMismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		writer := newSnapshotWriter(fs, ser, log, dir, nil, false, 0)
+		meta := types.SnapshotMetadata{LastIncludedIndex: 20, LastIncludedTerm: 2}
+		testutil.RequireNoError(t, writer.Write(ctx, meta, []byte("snap-20")))
+
+		// Replace metadata with a different index.
+		wrongMetaBytes, err := ser.MarshalSnapshotMetadata(types.SnapshotMetadata{
+			LastIncludedIndex: 30,
+			LastIncludedTerm:  2,
+		})
+		testutil.RequireNoError(t, err)
+		testutil.RequireNoError(t, fs.WriteFile(fs.Path(dir, snapshotMetaFilename), wrongMetaBytes, ownRWOthR))
+
+		reader := newSnapshotReader(fs, ser, log, dir)
+		_, _, err = reader.Read(ctx)
+		testutil.AssertErrorIs(t, err, ErrCorruptedSnapshot)
+	})
+
+	t.Run("BitRot", func(t *testing.T) {
+		dir := t.TempDir()
+		writer := newSnapshotWriter(fs, ser, log, dir, nil, false, 0)
+		meta := types.SnapshotMetadata{LastIncludedIndex: 20, LastIncludedTerm: 2}
+		testutil.RequireNoError(t, writer.Write(ctx, meta, []byte("snap-20")))
+
+		dataPath := fs.Path(dir, snapshotDataFilename)
+		raw, err := fs.ReadFile(dataPath)
+		testutil.RequireNoError(t, err)
+		raw[len(raw)-1] ^= 0xFF
+		testutil.RequireNoError(t, fs.WriteFile(dataPath, raw, ownRWOthR))
+
+		reader := newSnapshotReader(fs, ser, log, dir)
+		_, _, err = reader.Read(ctx)
+		testutil.AssertErrorIs(t, err, ErrCorruptedSnapshot)
+	})
+}
