@@ -1333,3 +1333,73 @@ func TestNetworkManager_LocalAddr(t *testing.T) {
 		addrAfterStop,
 	)
 }
+
+func TestNetworkManager_NoDialAfterShutdown(t *testing.T) {
+	nm := mockNMForHandler(t)
+	nm.peers["peer1"] = PeerConfig{ID: "peer1", Address: "127.0.0.1:12345"}
+	nm.peers["peer2"] = PeerConfig{ID: "peer2", Address: "127.0.0.1:12346"}
+	nm.isShutdown.Store(true)
+
+	t.Run("ResetConnection missing peer returns ErrShuttingDown", func(t *testing.T) {
+		err := nm.ResetConnection(context.Background(), "peer1")
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+
+		nm.mu.RLock()
+		_, exists := nm.peerClients["peer1"]
+		nm.mu.RUnlock()
+		testutil.AssertFalse(t, exists, "ResetConnection should not insert peer after shutdown")
+	})
+
+	t.Run("ResetConnection existing peer returns ErrShuttingDown", func(t *testing.T) {
+		pc := &peerConnection{id: "peer2", addr: "127.0.0.1:12346"}
+		nm.mu.Lock()
+		nm.peerClients["peer2"] = pc
+		nm.mu.Unlock()
+
+		err := nm.ResetConnection(context.Background(), "peer2")
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+
+		pc.mu.Lock()
+		conn := pc.conn
+		pc.mu.Unlock()
+		testutil.AssertNil(t, conn, "ResetConnection should not dial after shutdown")
+		testutil.AssertFalse(t, pc.connected.Load(), "peer should remain disconnected after shutdown")
+	})
+
+	t.Run("getOrCreatePeerClient returns ErrShuttingDown", func(t *testing.T) {
+		client, err := nm.getOrCreatePeerClient(context.Background(), "peer1")
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+		testutil.AssertNil(t, client)
+
+		nm.mu.RLock()
+		_, exists := nm.peerClients["peer1"]
+		nm.mu.RUnlock()
+		testutil.AssertFalse(t, exists, "getOrCreatePeerClient should not insert peer after shutdown")
+	})
+
+	t.Run("getOrCreatePeerClientLocked returns ErrShuttingDown", func(t *testing.T) {
+		nm.mu.Lock()
+		client, err := nm.getOrCreatePeerClientLocked(context.Background(), "peer1")
+		nm.mu.Unlock()
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+		testutil.AssertNil(t, client)
+
+		nm.mu.RLock()
+		_, exists := nm.peerClients["peer1"]
+		nm.mu.RUnlock()
+		testutil.AssertFalse(t, exists, "getOrCreatePeerClientLocked should not insert peer after shutdown")
+	})
+
+	t.Run("connectToPeerLocked returns ErrShuttingDown", func(t *testing.T) {
+		pc := &peerConnection{id: "peer1", addr: "127.0.0.1:12345"}
+		nm.mu.Lock()
+		err := nm.connectToPeerLocked(pc)
+		nm.mu.Unlock()
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+
+		pc.mu.Lock()
+		conn := pc.conn
+		pc.mu.Unlock()
+		testutil.AssertNil(t, conn, "connectToPeerLocked should not dial after shutdown")
+	})
+}
