@@ -858,14 +858,42 @@ func TestTruncateLogSuffix(t *testing.T) {
 			}).
 			Build()
 
-		s.firstLogIndex.Store(5)
+		s.firstLogIndex.Store(1)
 		s.lastLogIndex.Store(10)
 
-		err := s.TruncateLogSuffix(context.Background(), 3)
+		err := s.TruncateLogSuffix(context.Background(), 1)
 
 		testutil.AssertNoError(t, err)
 		testutil.AssertTrue(t, rewriteCalled, "Rewrite should have been called")
 		checkStorage(t, s, 0, 0, storageStatusReady)
+	})
+
+	t.Run("Index at or below compacted boundary", func(t *testing.T) {
+		rewriteCalled := false
+
+		s, _ := newTestStorageBuilder(t).
+			WithDeps(func(deps *mockStorageDependencies) {
+				deps.logRewriter.rewriteFunc = func(ctx context.Context, entries []types.LogEntry) ([]types.IndexOffsetPair, error) {
+					rewriteCalled = true
+					return []types.IndexOffsetPair{}, nil
+				}
+			}).
+			Build()
+
+		s.firstLogIndex.Store(5)
+		s.lastLogIndex.Store(10)
+
+		err := s.TruncateLogSuffix(context.Background(), 3)
+		testutil.AssertError(t, err)
+		testutil.AssertErrorIs(t, err, ErrIndexOutOfRange)
+		testutil.AssertFalse(t, rewriteCalled, "Rewrite should not have been called below compacted boundary")
+		checkStorage(t, s, 5, 10, storageStatusReady)
+
+		err = s.TruncateLogSuffix(context.Background(), 5)
+		testutil.AssertError(t, err)
+		testutil.AssertErrorIs(t, err, ErrIndexOutOfRange)
+		testutil.AssertFalse(t, rewriteCalled, "Rewrite should not have been called at compacted boundary")
+		checkStorage(t, s, 5, 10, storageStatusReady)
 	})
 
 	t.Run("Rewrite error", func(t *testing.T) {

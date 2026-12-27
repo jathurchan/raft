@@ -931,6 +931,58 @@ func TestRaftLog_LogManager_TruncateSuffix(t *testing.T) {
 			)
 		}
 	})
+
+	t.Run("RefusesTruncateAtOrBelowCompactedBoundary", func(t *testing.T) {
+		lm, _, _ := setupLogManager(t)
+		ctx := context.Background()
+
+		if err := lm.AppendEntries(ctx, prepareTestEntries(1, 10, 1)); err != nil {
+			t.Fatalf("AppendEntries failed: %v", err)
+		}
+		if err := lm.TruncatePrefix(ctx, 5); err != nil {
+			t.Fatalf("TruncatePrefix failed: %v", err)
+		}
+
+		if err := lm.TruncateSuffix(ctx, 1); !errors.Is(err, ErrCompacted) {
+			t.Fatalf("Expected ErrCompacted for index 1, got: %v", err)
+		}
+		if got := lm.GetFirstIndexUnsafe(); got != 5 {
+			t.Errorf("Expected firstIndex to remain 5, got %d", got)
+		}
+		if got := lm.GetLastIndexUnsafe(); got != 10 {
+			t.Errorf("Expected lastIndex to remain 10, got %d", got)
+		}
+
+		if err := lm.TruncateSuffix(ctx, 5); !errors.Is(err, ErrCompacted) {
+			t.Fatalf("Expected ErrCompacted for boundary index 5, got: %v", err)
+		}
+		if got := lm.GetFirstIndexUnsafe(); got != 5 {
+			t.Errorf("Expected firstIndex to remain 5, got %d", got)
+		}
+		if got := lm.GetLastIndexUnsafe(); got != 10 {
+			t.Errorf("Expected lastIndex to remain 10, got %d", got)
+		}
+
+		if err := lm.TruncateSuffixUnsafe(ctx, 5); !errors.Is(err, ErrCompacted) {
+			t.Fatalf("Expected ErrCompacted from TruncateSuffixUnsafe for index 5, got: %v", err)
+		}
+		if got := lm.GetFirstIndexUnsafe(); got != 5 {
+			t.Errorf("Expected firstIndex to remain 5, got %d", got)
+		}
+		if got := lm.GetLastIndexUnsafe(); got != 10 {
+			t.Errorf("Expected lastIndex to remain 10, got %d", got)
+		}
+
+		if err := lm.TruncateSuffix(ctx, 6); err != nil {
+			t.Fatalf("Expected truncation strictly above boundary to succeed, got: %v", err)
+		}
+		if got := lm.GetFirstIndexUnsafe(); got != 5 {
+			t.Errorf("Expected firstIndex to remain 5, got %d", got)
+		}
+		if got := lm.GetLastIndexUnsafe(); got != 5 {
+			t.Errorf("Expected lastIndex to become 5, got %d", got)
+		}
+	})
 }
 
 func TestRaftLog_LogManager_TruncateSuffixUnsafe(t *testing.T) {

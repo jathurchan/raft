@@ -3083,3 +3083,262 @@ func TestReplicationManager_StaleAppendReplyIgnored(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicationManager_CompactedAndCommittedLogProtection(t *testing.T) {
+	t.Run("DelayedPrevLogZeroDoesNotWipeCompactedLog", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		for i := types.Index(100); i <= 120; i++ {
+			logMgr.AddEntry(i, 3, []byte(fmt.Sprintf("cmd%d", i)))
+		}
+		logMgr.SetState(100, 120, 3)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 3
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "leader1"
+		stateMgr.commitIndex = 120
+		stateMgr.mu.Unlock()
+
+		var truncateCalls int
+		logMgr.truncateSuffixUnsafeFunc = func(ctx context.Context, newLastIndexPlusOne types.Index) error {
+			truncateCalls++
+			return logMgr.truncateSuffixInternal(newLastIndexPlusOne)
+		}
+
+		staleEntries := make([]types.LogEntry, 10)
+		for i := range staleEntries {
+			staleEntries[i] = types.LogEntry{Index: types.Index(i + 1), Term: 1, Command: []byte("stale")}
+		}
+		args := &types.AppendEntriesArgs{
+			Term:         3,
+			LeaderID:     "leader1",
+			PrevLogIndex: 0,
+			PrevLogTerm:  0,
+			Entries:      staleEntries,
+			LeaderCommit: 10,
+		}
+
+		reply, err := rm.HandleAppendEntries(context.Background(), args)
+
+		testutil.AssertNoError(t, err)
+		testutil.AssertTrue(t, reply.Success, "expected delayed AppendEntries to be accepted as a no-op")
+		testutil.AssertEqual(t, 0, truncateCalls, "expected no truncation for compacted entries")
+		testutil.AssertEqual(t, types.Index(100), logMgr.GetFirstIndex(), "expected firstIndex to remain 100")
+		testutil.AssertEqual(t, types.Index(120), logMgr.GetLastIndexUnsafe(), "expected lastIndex to remain 120")
+		testutil.AssertEqual(t, types.Index(120), stateMgr.GetCommitIndex(), "expected commitIndex to remain 120")
+		_, has1 := logMgr.entries[1]
+		_, has100 := logMgr.entries[100]
+		_, has120 := logMgr.entries[120]
+		testutil.AssertFalse(t, has1, "expected stale entry 1 not to be appended")
+		testutil.AssertTrue(t, has100, "expected compacted boundary entry 100 to be preserved")
+		testutil.AssertTrue(t, has120, "expected committed entry 120 to be preserved")
+	})
+
+	t.Run("OverlappingPrevLogZeroAppendsAfterCompactedAndCommittedPrefix", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		logMgr.AddEntry(100, 2, []byte("e100"))
+		logMgr.AddEntry(101, 2, []byte("e101"))
+		logMgr.AddEntry(102, 2, []byte("old102"))
+		logMgr.SetState(100, 102, 2)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 3
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "leader1"
+		stateMgr.commitIndex = 101
+		stateMgr.mu.Unlock()
+
+		entries := make([]types.LogEntry, 103)
+		for i := types.Index(1); i <= 101; i++ {
+			entries[i-1] = types.LogEntry{Index: i, Term: 2, Command: []byte("prefix")}
+		}
+		entries[101] = types.LogEntry{Index: 102, Term: 3, Command: []byte("new102")}
+		entries[102] = types.LogEntry{Index: 103, Term: 3, Command: []byte("new103")}
+
+		args := &types.AppendEntriesArgs{
+			Term:         3,
+			LeaderID:     "leader1",
+			PrevLogIndex: 0,
+			PrevLogTerm:  0,
+			Entries:      entries,
+			LeaderCommit: 103,
+		}
+
+		reply, err := rm.HandleAppendEntries(context.Background(), args)
+
+		testutil.AssertNoError(t, err)
+		testutil.AssertTrue(t, reply.Success)
+		testutil.AssertEqual(t, types.Index(100), logMgr.GetFirstIndex(), "expected firstIndex to remain 100")
+		testutil.AssertEqual(t, types.Index(103), logMgr.GetLastIndexUnsafe(), "expected lastIndex to advance to 103")
+		testutil.AssertEqual(t, types.Term(2), logMgr.entries[100].Term, "expected boundary entry 100 to remain intact")
+		testutil.AssertEqual(t, types.Term(2), logMgr.entries[101].Term, "expected committed entry 101 to remain intact")
+		testutil.AssertEqual(t, types.Term(3), logMgr.entries[102].Term, "expected uncommitted conflict at 102 to be replaced")
+		testutil.AssertEqual(t, []byte("new102"), logMgr.entries[102].Command)
+		testutil.AssertEqual(t, types.Term(3), logMgr.entries[103].Term, "expected entry 103 to be appended")
+		testutil.AssertEqual(t, types.Index(103), stateMgr.GetCommitIndex(), "expected commitIndex to advance to 103")
+	})
+
+	t.Run("TransientGetTermErrorAbortsWithoutTruncating", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		for i := types.Index(1); i <= 10; i++ {
+			logMgr.AddEntry(i, 2, []byte(fmt.Sprintf("cmd%d", i)))
+		}
+		logMgr.SetState(1, 10, 2)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "leader1"
+		stateMgr.commitIndex = 5
+		stateMgr.mu.Unlock()
+
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			if index == 7 {
+				return 0, context.DeadlineExceeded
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		var truncateCalls int
+		logMgr.truncateSuffixUnsafeFunc = func(ctx context.Context, newLastIndexPlusOne types.Index) error {
+			truncateCalls++
+			return logMgr.truncateSuffixInternal(newLastIndexPlusOne)
+		}
+
+		args := &types.AppendEntriesArgs{
+			Term:         2,
+			LeaderID:     "leader1",
+			PrevLogIndex: 5,
+			PrevLogTerm:  2,
+			Entries: []types.LogEntry{
+				{Index: 6, Term: 2},
+				{Index: 7, Term: 2},
+				{Index: 8, Term: 2},
+			},
+			LeaderCommit: 5,
+		}
+
+		reply, err := rm.HandleAppendEntries(context.Background(), args)
+
+		testutil.AssertError(t, err)
+		testutil.AssertErrorIs(t, err, context.DeadlineExceeded)
+		testutil.AssertFalse(t, reply.Success, "expected reply.Success to be false on GetTermUnsafe error")
+		testutil.AssertEqual(t, 0, truncateCalls, "expected no truncation on transient GetTermUnsafe error")
+		testutil.AssertEqual(t, types.Index(10), logMgr.GetLastIndexUnsafe(), "expected log entries 7..10 to be preserved")
+	})
+
+	t.Run("CommittedEntryNeverTruncatedEvenOnGetTermError", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		for i := types.Index(1); i <= 10; i++ {
+			logMgr.AddEntry(i, 2, []byte(fmt.Sprintf("cmd%d", i)))
+		}
+		logMgr.SetState(1, 10, 2)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "leader1"
+		stateMgr.commitIndex = 10
+		stateMgr.mu.Unlock()
+
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			if index == 6 {
+				return 0, context.DeadlineExceeded
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		var truncateCalls int
+		logMgr.truncateSuffixUnsafeFunc = func(ctx context.Context, newLastIndexPlusOne types.Index) error {
+			truncateCalls++
+			return logMgr.truncateSuffixInternal(newLastIndexPlusOne)
+		}
+
+		args := &types.AppendEntriesArgs{
+			Term:         2,
+			LeaderID:     "leader1",
+			PrevLogIndex: 5,
+			PrevLogTerm:  2,
+			Entries: []types.LogEntry{
+				{Index: 6, Term: 2},
+				{Index: 7, Term: 2},
+				{Index: 8, Term: 2},
+			},
+			LeaderCommit: 10,
+		}
+
+		reply, err := rm.HandleAppendEntries(context.Background(), args)
+
+		testutil.AssertNoError(t, err)
+		testutil.AssertTrue(t, reply.Success)
+		testutil.AssertEqual(t, 0, truncateCalls, "expected committed entries never to trigger truncation")
+		testutil.AssertEqual(t, types.Index(10), logMgr.GetLastIndexUnsafe(), "expected committed log to remain intact")
+	})
+
+	t.Run("ConcurrentCompactionErrCompactedSkipsEntryWithoutTruncating", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		for i := types.Index(1); i <= 10; i++ {
+			logMgr.AddEntry(i, 2, []byte(fmt.Sprintf("cmd%d", i)))
+		}
+		logMgr.SetState(1, 10, 2)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "leader1"
+		stateMgr.commitIndex = 0
+		stateMgr.mu.Unlock()
+
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			if index == 6 {
+				return 0, ErrCompacted
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		var truncateCalls int
+		logMgr.truncateSuffixUnsafeFunc = func(ctx context.Context, newLastIndexPlusOne types.Index) error {
+			truncateCalls++
+			return logMgr.truncateSuffixInternal(newLastIndexPlusOne)
+		}
+
+		args := &types.AppendEntriesArgs{
+			Term:         2,
+			LeaderID:     "leader1",
+			PrevLogIndex: 5,
+			PrevLogTerm:  2,
+			Entries: []types.LogEntry{
+				{Index: 6, Term: 2},
+				{Index: 7, Term: 2},
+				{Index: 8, Term: 2},
+				{Index: 9, Term: 2},
+				{Index: 10, Term: 2},
+				{Index: 11, Term: 2},
+			},
+			LeaderCommit: 0,
+		}
+
+		reply, err := rm.HandleAppendEntries(context.Background(), args)
+
+		testutil.AssertNoError(t, err)
+		testutil.AssertTrue(t, reply.Success)
+		testutil.AssertEqual(t, 0, truncateCalls, "expected ErrCompacted not to trigger truncation")
+		testutil.AssertEqual(t, types.Index(11), logMgr.GetLastIndexUnsafe(), "expected entry 11 to be appended without truncating 6..10")
+	})
+}
