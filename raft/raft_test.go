@@ -77,6 +77,9 @@ func TestRaft_RaftNode_Start(t *testing.T) {
 		if err != nil {
 			t.Errorf("Expected no error, got %v", err)
 		}
+		if !r.applyLoopStarted.Load() {
+			t.Errorf("Expected applyLoopStarted to be true after Start()")
+		}
 	})
 
 	t.Run("network manager start error", func(t *testing.T) {
@@ -263,6 +266,14 @@ func TestRaft_RaftNode_Stop(t *testing.T) {
 		if !networkStopCalled.Load() {
 			t.Errorf("Expected networkMgr.Stop() to be called even on timeout/cancel")
 		}
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.Errorf("Expected applyCh to remain open on stop timeout, got panic: %v", rec)
+				}
+			}()
+			r.applyCh <- types.ApplyMsg{}
+		}()
 	})
 
 	t.Run("network manager stop error", func(t *testing.T) {
@@ -295,7 +306,17 @@ func TestRaft_RaftNode_Stop(t *testing.T) {
 			return nil
 		}
 
-		err := r.Stop(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- r.Stop(context.Background())
+		}()
+
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("Stop() blocked when Start() was never called")
+		}
 		if err != nil {
 			t.Errorf("Expected no error, got %v", err)
 		}
