@@ -256,7 +256,7 @@ func TestInitialize(t *testing.T) {
 		testutil.AssertTrue(t, deps.recoverySvc.performRecoveryCalled)
 		testutil.AssertTrue(t, deps.recoverySvc.createMarkerCalled)
 		testutil.AssertTrue(t, deps.recoverySvc.cleanupTempFilesCalled)
-		testutil.AssertTrue(t, deps.recoverySvc.removeMarkerCalled)
+		testutil.AssertFalse(t, deps.recoverySvc.removeMarkerCalled)
 		checkStorage(t, s, 1, 1, storageStatusReady)
 	})
 
