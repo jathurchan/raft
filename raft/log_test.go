@@ -1898,3 +1898,40 @@ func TestRaftLog_LogManager_TryGetCachedTermUnlocked_NoTornReads(t *testing.T) {
 		}
 	}
 }
+
+func TestRaftLog_LogManager_GetEntries_PartiallyCompactedReturnsErrCompacted(t *testing.T) {
+	lm, store, _ := setupLogManager(t)
+	ctx := context.Background()
+
+	store.log = prepareTestEntries(5, 6, 2) // [5..10]
+	store.firstLogIndex = 5
+	testutil.RequireNoError(t, lm.Initialize(ctx))
+
+	// Request starts before compacted firstIndex (5) and ends inside [5..10].
+	_, err := lm.GetEntries(ctx, 3, 8)
+	testutil.AssertErrorIs(t, err, ErrCompacted)
+}
+
+func TestRaftLog_LogManager_TruncatePrefix_EmptyingLogResetsCachedLastState(t *testing.T) {
+	lm, _, _ := setupLogManager(t)
+	ctx := context.Background()
+
+	testutil.RequireNoError(t, lm.AppendEntries(ctx, prepareTestEntries(1, 5, 2)))
+	testutil.RequireNoError(t, lm.TruncatePrefix(ctx, 6))
+
+	testutil.AssertEqual(t, types.Index(0), lm.GetLastIndexUnsafe())
+	testutil.AssertEqual(t, types.Term(0), lm.GetLastTermUnsafe())
+}
+
+func TestRaftLog_LogManager_TruncateSuffix_UpdatesCacheEvenOnFetchEntryTermError(t *testing.T) {
+	lm, store, _ := setupLogManager(t)
+	ctx := context.Background()
+
+	testutil.RequireNoError(t, lm.AppendEntries(ctx, prepareTestEntries(1, 5, 2)))
+	store.setFailure("GetLogEntry", errors.New("read failed after truncate"))
+
+	err := lm.TruncateSuffix(ctx, 4)
+	testutil.AssertError(t, err)
+	testutil.AssertEqual(t, types.Index(3), lm.GetLastIndexUnsafe())
+	testutil.AssertEqual(t, types.Term(0), lm.GetLastTermUnsafe())
+}

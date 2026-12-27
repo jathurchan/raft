@@ -3494,3 +3494,196 @@ func TestReplicationManager_HandleAppendEntries_PersistErrorDoesNotReplyHigherTe
 	term, _, _ := realSM.GetState()
 	testutil.AssertEqual(t, types.Term(3), term)
 }
+
+func TestReplicationManager_HasValidLease_FalseWhenNotLeaderOrTermChanged(t *testing.T) {
+	rm, _, stateMgr, _, _, clock := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	rm.leaderLeaseEnabled = true
+	rm.leaseDuration = 500 * time.Millisecond
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 3
+	stateMgr.currentRole = types.RoleLeader
+	stateMgr.leaderID = rm.id
+	stateMgr.mu.Unlock()
+
+	rm.mu.Lock()
+	rm.InitializeLeaderState()
+	rm.recordLeaseAck("node2", clock.Now())
+	rm.mu.Unlock()
+	testutil.AssertTrue(t, rm.HasValidLease(context.Background()))
+
+	// Stepping down to Follower must invalidate the lease immediately.
+	stateMgr.mu.Lock()
+	stateMgr.currentRole = types.RoleFollower
+	stateMgr.leaderID = "node2"
+	stateMgr.mu.Unlock()
+	testutil.AssertFalse(t, rm.HasValidLease(context.Background()), "follower must never hold a valid leader lease")
+
+	// Becoming Leader in a newer term without renewing must not reuse prior term's lease.
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 4
+	stateMgr.currentRole = types.RoleLeader
+	stateMgr.leaderID = rm.id
+	stateMgr.mu.Unlock()
+	testutil.AssertFalse(t, rm.HasValidLease(context.Background()), "prior term lease must not be valid in a newer term")
+}
+
+func TestReplicationManager_VerifyLeadershipAndGetCommitIndex_DoesNotExtendLeaseAfterStepDown(t *testing.T) {
+	rm, logMgr, stateMgr, networkMgr, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	rm.leaderLeaseEnabled = true
+	rm.leaseDuration = 500 * time.Millisecond
+	logMgr.AddEntry(1, 3, []byte("cmd1"))
+	logMgr.SetState(1, 1, 3)
+
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 3
+	stateMgr.currentRole = types.RoleLeader
+	stateMgr.leaderID = rm.id
+	stateMgr.commitIndex = 1
+	stateMgr.mu.Unlock()
+
+	rm.mu.Lock()
+	rm.InitializeLeaderState()
+	rm.mu.Unlock()
+
+	networkMgr.sendAppendEntriesFunc = func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "node2"
+		stateMgr.mu.Unlock()
+		return &types.AppendEntriesReply{Term: 3, Success: true}, nil
+	}
+
+	_, err := rm.VerifyLeadershipAndGetCommitIndex(context.Background())
+	testutil.AssertErrorIs(t, err, ErrNotLeader)
+	rm.mu.RLock()
+	expiry := rm.leaseExpiry
+	rm.mu.RUnlock()
+	testutil.AssertTrue(t, expiry.IsZero(), "lease must not be extended after stepping down")
+}
+
+func TestReplicationManager_LeaderLease_AdaptsToFasterTickInterval(t *testing.T) {
+	rm, _, stateMgr, _, _, clock := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	rm.leaderLeaseEnabled = true
+	rm.cfg.Options.ElectionTickCount = 10
+	rm.leaseDuration = 10 * NominalTickInterval / 2 // 500ms nominal
+
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleLeader
+	stateMgr.leaderID = rm.id
+	stateMgr.mu.Unlock()
+
+	rm.mu.Lock()
+	rm.InitializeLeaderState()
+	rm.mu.Unlock()
+
+	// Drive Tick() every 20ms instead of NominalTickInterval (100ms).
+	rm.Tick(context.Background())
+	clock.Advance(20 * time.Millisecond)
+	rm.Tick(context.Background())
+
+	sentAt := clock.Now()
+	rm.mu.Lock()
+	rm.recordLeaseAck("node2", sentAt)
+	expiry := rm.leaseExpiry
+	rm.mu.Unlock()
+
+	maxSafeExpiry := sentAt.Add(10 * 20 * time.Millisecond / 2) // 100ms
+	testutil.AssertTrue(
+		t,
+		!expiry.After(maxSafeExpiry),
+		"lease expiry %v exceeds safe bound %v for 20ms tick interval",
+		expiry,
+		maxSafeExpiry,
+	)
+}
+
+func TestReplicationManager_SendHeartbeats_NoDataRaceWithStateChange(t *testing.T) {
+	rm, _, _, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             rm.id,
+		Mu:             rm.mu,
+		IsShutdown:     rm.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        newMockStorage(),
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 1
+	realSM.(*stateManager).role = types.RoleLeader
+	realSM.(*stateManager).leaderID = rm.id
+	rm.stateMgr = realSM
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			rm.SendHeartbeats(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			_, _, _ = realSM.CheckTermAndStepDown(context.Background(), types.Term(i+2), "node2")
+		}
+	}()
+	wg.Wait()
+}
+
+func TestReplicationManager_HandleAppendEntries_RejectionDoesNotFabricateMatchIndex(t *testing.T) {
+	rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	logMgr.AddEntry(1, 1, []byte("a"))
+	logMgr.AddEntry(2, 1, []byte("b"))
+	logMgr.AddEntry(3, 1, []byte("c"))
+	logMgr.SetState(1, 3, 1)
+
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+	stateMgr.leaderID = "leader1"
+	stateMgr.mu.Unlock()
+
+	reply, err := rm.HandleAppendEntries(context.Background(), &types.AppendEntriesArgs{
+		Term:         2,
+		LeaderID:     "leader1",
+		PrevLogIndex: 3,
+		PrevLogTerm:  2, // mismatch with local term 1
+	})
+	testutil.RequireNoError(t, err)
+	testutil.AssertFalse(t, reply.Success)
+	testutil.AssertEqual(t, types.Index(0), reply.MatchIndex, "rejected AppendEntries must not fabricate unverified MatchIndex")
+}
+
+func TestReplicationManager_HandleLogInconsistency_IgnoresUnverifiedMatchIndexHint(t *testing.T) {
+	rm, _, _, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	peerID := types.NodeID("node2")
+	rm.mu.Lock()
+	peerState := rm.peerStates[peerID]
+	peerState.NextIndex = 10
+	peerState.MatchIndex = 2
+	rm.mu.Unlock()
+
+	rm.handleLogInconsistency(peerState, peerID, &types.AppendEntriesReply{
+		Term:          2,
+		Success:       false,
+		ConflictIndex: 6,
+		MatchIndex:    5,
+	})
+	testutil.AssertEqual(t, types.Index(2), peerState.MatchIndex, "must ignore unverified MatchIndex hint on rejection")
+}

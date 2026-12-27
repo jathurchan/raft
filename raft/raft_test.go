@@ -1402,3 +1402,23 @@ func TestRaftNode_CandidateStepDownOnRPCErrorStillResetsElectionState(t *testing
 		)
 	})
 }
+
+func TestRaftNode_ApplyEntries_SkipsEntriesAlreadyCoveredByLastApplied(t *testing.T) {
+	r, stateMgr, _, _, _, _, _, applier := createTestRaftNode(t)
+	stateMgr.commitIndex = 20
+	stateMgr.lastApplied = 15
+
+	var applied []types.Index
+	applier.applyFunc = func(ctx context.Context, index types.Index, command []byte) (any, error) {
+		applied = append(applied, index)
+		return nil, nil
+	}
+
+	r.applyEntries([]types.LogEntry{
+		{Index: 11, Term: 1, Command: []byte("stale11")},
+		{Index: 15, Term: 1, Command: []byte("stale15")},
+		{Index: 16, Term: 2, Command: []byte("fresh16")},
+	})
+
+	testutil.AssertEqual(t, []types.Index{16}, applied, "must skip entries <= lastApplied")
+}

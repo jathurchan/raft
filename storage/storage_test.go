@@ -3109,3 +3109,15 @@ func TestFileStorage_RejectsOperationsAfterClose(t *testing.T) {
 	testutil.AssertError(t, err)
 	testutil.AssertError(t, st.ResetLog(ctx, types.LogEntry{Index: 1, Term: 1}))
 }
+
+func TestGetLogEntries_PartiallyCompactedRangeReturnsIndexOutOfRange(t *testing.T) {
+	ctx := context.Background()
+	st := newDiskStorage(t, t.TempDir())
+	defer func() { _ = st.Close() }()
+
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 10)))
+	testutil.RequireNoError(t, st.TruncateLogPrefix(ctx, 5)) // log holds [5..10]
+
+	_, err := st.GetLogEntries(ctx, 3, 8)
+	testutil.AssertErrorIs(t, err, ErrIndexOutOfRange)
+}
