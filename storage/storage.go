@@ -1013,6 +1013,24 @@ func (s *FileStorage) TruncateLogSuffix(ctx context.Context, index types.Index) 
 			return err
 		}
 		if index <= first {
+			if first > 1 {
+				err := fmt.Errorf(
+					"%w: truncate suffix index %d at or below compacted first log index %d",
+					ErrIndexOutOfRange,
+					index,
+					first,
+				)
+				s.logger.Warnw(
+					"Truncate suffix index at or below compacted boundary",
+					"error",
+					err,
+					"index",
+					index,
+					"first",
+					first,
+				)
+				return err
+			}
 			s.logger.Infow("Truncating entire log (suffix)", "index", index, "first", first)
 			return s.truncateLogRange(ctx, 0, 0)
 		}
