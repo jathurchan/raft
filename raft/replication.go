@@ -109,7 +109,7 @@ type ReplicationManagerDeps struct {
 	Metrics        Metrics
 	Logger         logger.Logger
 	Clock          Clock
-	IsShutdownFlag *atomic.Bool
+	IsShutdown     *atomic.Bool
 	ApplyNotifyCh  chan<- struct{} // Channel to notify the core Raft loop to apply entries
 }
 
@@ -163,7 +163,7 @@ func validateReplicationManagerDeps(deps ReplicationManagerDeps) error {
 	if err := checkPtr(deps.ApplyNotifyCh, "ApplyNotifyCh"); err != nil {
 		return err
 	}
-	if err := checkPtr(deps.IsShutdownFlag, "IsShutdownFlag"); err != nil {
+	if err := checkPtr(deps.IsShutdown, "IsShutdown"); err != nil {
 		return err
 	}
 	if deps.QuorumSize <= 0 {
@@ -249,7 +249,7 @@ func NewReplicationManager(deps ReplicationManagerDeps) (ReplicationManager, err
 
 	rm := &replicationManager{
 		mu:         deps.Mu,
-		isShutdown: deps.IsShutdownFlag,
+		isShutdown: deps.IsShutdown,
 		id:         deps.ID,
 		peers:      deps.Peers,
 		quorumSize: deps.QuorumSize,

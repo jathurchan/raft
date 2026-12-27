@@ -200,15 +200,15 @@ type logManager struct {
 // NewLogManager creates and initializes a new LogManager instance.
 func NewLogManager(
 	mu *sync.RWMutex,
-	shutdownFlag *atomic.Bool,
+	isShutdown *atomic.Bool,
 	deps Dependencies,
 	nodeID types.NodeID,
 ) LogManager {
 	if mu == nil {
 		panic("raft: NewLogManager requires non-nil mutex")
 	}
-	if shutdownFlag == nil {
-		panic("raft: NewLogManager requires non-nil shutdownFlag")
+	if isShutdown == nil {
+		panic("raft: NewLogManager requires non-nil isShutdown")
 	}
 	if deps.Storage == nil {
 		panic("raft: NewLogManager requires non-nil Storage dependency")
@@ -225,7 +225,7 @@ func NewLogManager(
 
 	return &logManager{
 		mu:         mu,
-		isShutdown: shutdownFlag,
+		isShutdown: isShutdown,
 		id:         nodeID,
 		storage:    deps.Storage,
 		metrics:    deps.Metrics,

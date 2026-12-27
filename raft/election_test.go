@@ -156,7 +156,7 @@ func TestValidateElectionManagerDeps(t *testing.T) {
 			errMsg:  "mutex (Mu) must not be nil",
 		},
 		{
-			name: "NilShutdownFlag",
+			name: "NilIsShutdown",
 			modify: func(deps *ElectionManagerDeps) {
 				deps.IsShutdown = nil
 			},

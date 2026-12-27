@@ -85,12 +85,12 @@ func TestRaftLog_NewLogManager_Panics(t *testing.T) {
 			wantMsg:  "raft: NewLogManager requires non-nil mutex",
 		},
 		{
-			name:     "NilShutdownFlag",
+			name:     "NilIsShutdown",
 			mu:       validMu,
 			shutdown: nil,
 			deps:     validDeps,
 			nodeID:   validNodeID,
-			wantMsg:  "raft: NewLogManager requires non-nil shutdownFlag",
+			wantMsg:  "raft: NewLogManager requires non-nil isShutdown",
 		},
 		{
 			name:     "NilStorage",
