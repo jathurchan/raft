@@ -17,6 +17,7 @@ import (
 	"github.com/jathurchan/raft/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -1401,5 +1402,132 @@ func TestNetworkManager_NoDialAfterShutdown(t *testing.T) {
 		conn := pc.conn
 		pc.mu.Unlock()
 		testutil.AssertNil(t, conn, "connectToPeerLocked should not dial after shutdown")
+	})
+}
+
+func TestNetworkManager_StopClearsPeerStateAndHandlesNil(t *testing.T) {
+	t.Run("clears pc.conn and pc.connected on Stop", func(t *testing.T) {
+		nm := mockNMForHandler(t)
+		conn, err := grpc.NewClient(
+			"127.0.0.1:12345",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		testutil.AssertNoError(t, err)
+
+		pc := &peerConnection{
+			id:   "peer1",
+			addr: "127.0.0.1:12345",
+			conn: conn,
+		}
+		pc.connected.Store(true)
+
+		nm.mu.Lock()
+		nm.peerClients["peer1"] = pc
+		nm.mu.Unlock()
+
+		err = nm.Stop()
+		testutil.AssertNoError(t, err)
+
+		pc.mu.Lock()
+		gotConn := pc.conn
+		pc.mu.Unlock()
+		testutil.AssertNil(t, gotConn, "Stop should clear pc.conn")
+		testutil.AssertFalse(t, pc.connected.Load(), "Stop should mark peer disconnected")
+	})
+
+	t.Run("handles nil entry in peerClients without panicking", func(t *testing.T) {
+		nm := mockNMForHandler(t)
+		conn, err := grpc.NewClient(
+			"127.0.0.1:12345",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		testutil.AssertNoError(t, err)
+
+		validPC := &peerConnection{
+			id:   "peer-valid",
+			addr: "127.0.0.1:12345",
+			conn: conn,
+		}
+		validPC.connected.Store(true)
+
+		nm.mu.Lock()
+		nm.peerClients["nil-peer"] = nil
+		nm.peerClients["peer-valid"] = validPC
+		nm.mu.Unlock()
+
+		err = nm.Stop()
+		testutil.AssertNoError(t, err)
+
+		validPC.mu.Lock()
+		gotConn := validPC.conn
+		validPC.mu.Unlock()
+		testutil.AssertNil(t, gotConn, "Stop should clear valid peer's conn")
+		testutil.AssertFalse(t, validPC.connected.Load(), "Stop should mark valid peer disconnected")
+	})
+
+	t.Run("concurrent ResetConnection and getOrCreatePeerClient racing with Stop", func(t *testing.T) {
+		const iterations = 20
+		for i := range iterations {
+			nm := mockNMForHandler(t)
+			peers := []types.NodeID{"peer1", "peer2", "peer3"}
+			for idx, p := range peers {
+				nm.peers[p] = PeerConfig{ID: p, Address: fmt.Sprintf("127.0.0.1:%d", 12345+idx)}
+			}
+
+			var wg sync.WaitGroup
+			startCh := make(chan struct{})
+
+			for _, p := range peers {
+				wg.Add(2)
+				go func(peerID types.NodeID) {
+					defer wg.Done()
+					<-startCh
+					_ = nm.ResetConnection(context.Background(), peerID)
+				}(p)
+				go func(peerID types.NodeID) {
+					defer wg.Done()
+					<-startCh
+					_, _ = nm.getOrCreatePeerClient(context.Background(), peerID)
+				}(p)
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				_ = nm.Stop()
+			}()
+
+			close(startCh)
+			wg.Wait()
+
+			nm.mu.Lock()
+			for peerID, pc := range nm.peerClients {
+				if pc == nil {
+					continue
+				}
+				pc.mu.Lock()
+				gotConn := pc.conn
+				pc.mu.Unlock()
+				testutil.AssertNil(
+					t,
+					gotConn,
+					"iteration %d: peer %s should have nil conn after Stop",
+					i,
+					peerID,
+				)
+				testutil.AssertFalse(
+					t,
+					pc.connected.Load(),
+					"iteration %d: peer %s should be disconnected after Stop",
+					i,
+					peerID,
+				)
+			}
+			nm.mu.Unlock()
+
+			err := nm.ResetConnection(context.Background(), "peer1")
+			testutil.AssertErrorIs(t, err, ErrShuttingDown)
+		}
 	})
 }
