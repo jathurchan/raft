@@ -202,7 +202,7 @@ func setupDefaultNetworkManager(
 		KeepaliveTime:      1 * time.Second,
 		KeepaliveTimeout:   500 * time.Millisecond,
 	}
-	nm, handler, shutdownFlag, clock := setupNetworkManagerWithOpts(
+	nm, handler, isShutdown, clock := setupNetworkManagerWithOpts(
 		t,
 		id,
 		addr,
@@ -211,7 +211,7 @@ func setupDefaultNetworkManager(
 		newControlledMockClock(),
 		newMockMetrics(),
 	)
-	return nm, handler, shutdownFlag, clock.(*controlledMockClock)
+	return nm, handler, isShutdown, clock.(*controlledMockClock)
 }
 
 func TestNewGRPCNetworkManager(t *testing.T) {

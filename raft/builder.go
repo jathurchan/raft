@@ -85,7 +85,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 
 	log := b.logger.WithNodeID(b.config.ID).WithComponent("raft")
 	mu := &sync.RWMutex{}
-	shutdownFlag := &atomic.Bool{}
+	isShutdown := &atomic.Bool{}
 
 	applyTimeout := b.config.Options.ApplyEntryTimeout
 	if applyTimeout <= 0 {
@@ -104,7 +104,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 	node := &raftNode{
 		id:                  b.config.ID,
 		mu:                  mu,
-		isShutdown:          shutdownFlag,
+		isShutdown:          isShutdown,
 		logger:              log,
 		clock:               b.clock,
 		applier:             b.applier,
@@ -123,7 +123,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 	stateManagerDeps := StateManagerDeps{
 		ID:             b.config.ID,
 		Mu:             mu,
-		IsShutdown:     shutdownFlag,
+		IsShutdown:     isShutdown,
 		LeaderChangeCh: node.leaderChangeCh,
 		Logger:         b.logger,
 		Metrics:        b.metrics,
@@ -134,7 +134,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create state manager: %w", err)
 	}
-	logMgr := NewLogManager(mu, shutdownFlag, deps, b.config.ID)
+	logMgr := NewLogManager(mu, isShutdown, deps, b.config.ID)
 
 	node.stateMgr = stateMgr
 	node.logMgr = logMgr
@@ -160,7 +160,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 		Metrics:           b.metrics,
 		Logger:            log,
 		Clock:             b.clock,
-		IsShutdown:        shutdownFlag,
+		IsShutdown:        isShutdown,
 		NotifyCommitCheck: func() {}, // Will be updated later
 	}
 	node.snapshotMgr, err = NewSnapshotManager(snapshotDeps)
@@ -180,7 +180,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 		Metrics:        b.metrics,
 		Logger:         log,
 		Clock:          b.clock,
-		IsShutdownFlag: shutdownFlag,
+		IsShutdown:     isShutdown,
 		ApplyNotifyCh:  node.applyNotifyCh,
 	}
 	node.replicationMgr, err = NewReplicationManager(replicationDeps)
@@ -194,7 +194,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 		Peers:             b.config.Peers,
 		QuorumSize:        quorum,
 		Mu:                mu,
-		IsShutdown:        shutdownFlag,
+		IsShutdown:        isShutdown,
 		StateMgr:          stateMgr,
 		LogMgr:            logMgr,
 		LeaderInitializer: node.replicationMgr, // replicationMgr implements LeaderInitializer
