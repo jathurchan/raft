@@ -1481,3 +1481,53 @@ func TestStateManager_BecomeFollower_IgnoresStaleTerm(t *testing.T) {
 	testutil.AssertEqual(t, types.RoleLeader, sm.role)
 	testutil.AssertEqual(t, testNodeID, sm.leaderID)
 }
+
+func TestStateManager_GrantVote_HigherTermStepsDownAndClearsLeader(t *testing.T) {
+	sm, _, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleLeader
+	sm.leaderID = testNodeID
+	sm.votedFor = testNodeID
+
+	granted := sm.GrantVote(context.Background(), types.NodeID("cand-2"), 5)
+	testutil.AssertTrue(t, granted)
+	testutil.AssertEqual(t, types.Term(5), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleFollower, sm.role)
+	testutil.AssertEqual(t, unknownNodeID, sm.leaderID)
+	testutil.AssertEqual(t, types.NodeID("cand-2"), sm.votedFor)
+
+	select {
+	case notified := <-sm.leaderChangeCh:
+		testutil.AssertEqual(t, unknownNodeID, notified)
+	default:
+		t.Fatal("expected leader change notification clearing leaderID")
+	}
+}
+
+func TestStateManager_GrantVote_HigherTermPersistFailureLeavesStateUnchanged(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleCandidate
+	sm.leaderID = testNodeID
+	sm.votedFor = testNodeID
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	granted := sm.GrantVote(context.Background(), types.NodeID("cand-2"), 5)
+	testutil.AssertFalse(t, granted)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleCandidate, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
+	testutil.AssertEqual(t, testNodeID, sm.votedFor)
+	testutil.AssertEqual(t, uint64(0), sm.termChangeCount.Load())
+
+	select {
+	case got := <-sm.leaderChangeCh:
+		t.Fatalf("unexpected leader change notification %q on failed persist", got)
+	default:
+	}
+}
