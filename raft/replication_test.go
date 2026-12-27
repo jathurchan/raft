@@ -3689,3 +3689,253 @@ func TestReplicationManager_HandleLogInconsistency_IgnoresUnverifiedMatchIndexHi
 	})
 	testutil.AssertEqual(t, types.Index(2), peerState.MatchIndex, "must ignore unverified MatchIndex hint on rejection")
 }
+
+func TestReplicationManager_ReadIndexHeartbeatClampsCompactedNextIndex(t *testing.T) {
+	rm, logMgr, _, networkMgr, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	logMgr.AddEntry(10, 1, []byte("boundary"))
+	logMgr.AddEntry(11, 1, []byte("e11"))
+	logMgr.SetState(10, 11, 1)
+
+	rm.mu.Lock()
+	rm.peerStates["node2"].NextIndex = 5 // behind compacted firstLogIndex (10)
+	rm.mu.Unlock()
+
+	var gotPrevIdx types.Index
+	var gotPrevTerm types.Term
+	networkMgr.sendAppendEntriesFunc = func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+		gotPrevIdx = args.PrevLogIndex
+		gotPrevTerm = args.PrevLogTerm
+		return &types.AppendEntriesReply{Term: 1, Success: true}, nil
+	}
+
+	ok := rm.sendSingleHeartbeatAndWait(context.Background(), "node2", 1, 11)
+	testutil.AssertTrue(t, ok, "heartbeat must clamp compacted nextIndex to firstLogIndex+1 instead of failing with ErrCompacted")
+	testutil.AssertEqual(t, types.Index(10), gotPrevIdx)
+	testutil.AssertEqual(t, types.Term(1), gotPrevTerm)
+}
+
+func TestReplicationManager_ProposeCanceledAndShutdownDraining(t *testing.T) {
+	t.Run("AlreadyCanceledContextDoesNotAppend", func(t *testing.T) {
+		rm, logMgr, _, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		var appended atomic.Int32
+		logMgr.appendEntriesFunc = func(ctx context.Context, entries []types.LogEntry) error {
+			appended.Add(1)
+			return nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, _, _, err := rm.Propose(ctx, []byte("cmd"))
+		testutil.AssertErrorIs(t, err, ErrTimeout)
+		testutil.AssertErrorIs(t, err, context.Canceled)
+		testutil.AssertEqual(t, int32(0), appended.Load(), "canceled proposal must not be appended")
+	})
+
+	t.Run("AppendProposalBatchChecksShutdown", func(t *testing.T) {
+		rm, logMgr, _, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		var appended atomic.Int32
+		logMgr.appendEntriesFunc = func(ctx context.Context, entries []types.LogEntry) error {
+			appended.Add(1)
+			return nil
+		}
+
+		rm.isShutdown.Store(true)
+		p := &pendingProposal{command: []byte("cmd"), done: make(chan proposalResult, 1)}
+		_, _, isLeader, err := rm.appendProposalBatch([]*pendingProposal{p})
+		testutil.AssertErrorIs(t, err, ErrShuttingDown)
+		testutil.AssertFalse(t, isLeader)
+		testutil.AssertEqual(t, int32(0), appended.Load())
+	})
+
+	t.Run("StopDrainsProposeQueue", func(t *testing.T) {
+		rm, _, _, _, _, _ := setupTestReplicationManager(t)
+
+		p := &pendingProposal{command: []byte("queued"), done: make(chan proposalResult, 1)}
+		rm.proposeMu.Lock()
+		rm.proposeQueue = append(rm.proposeQueue, p)
+		rm.proposeMu.Unlock()
+
+		rm.Stop()
+
+		select {
+		case res := <-p.done:
+			testutil.AssertErrorIs(t, res.err, ErrShuttingDown)
+		case <-time.After(time.Second):
+			t.Fatal("Stop did not drain queued proposal")
+		}
+	})
+}
+
+func TestReplicationManager_HigherTermReplyDoesNotSetLeaderID(t *testing.T) {
+	t.Run("SendSingleHeartbeatAndWait", func(t *testing.T) {
+		rm, _, stateMgr, networkMgr, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		leaderCh := make(chan types.NodeID, 1)
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
+			leaderCh <- rpcLeader
+			return true, 1, nil
+		}
+
+		networkMgr.sendAppendEntriesFunc = func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+			return &types.AppendEntriesReply{Term: 5, Success: false}, nil
+		}
+
+		ok := rm.sendSingleHeartbeatAndWait(context.Background(), "node2", 1, 0)
+		testutil.AssertFalse(t, ok)
+
+		select {
+		case got := <-leaderCh:
+			testutil.AssertEqual(t, unknownNodeID, got, "higher-term heartbeat reply must not set replying peer as leaderID")
+		case <-time.After(time.Second):
+			t.Fatal("expected CheckTermAndStepDown call")
+		}
+	})
+
+	t.Run("HandleAppendReply", func(t *testing.T) {
+		rm, _, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		leaderCh := make(chan types.NodeID, 1)
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
+			leaderCh <- rpcLeader
+			return true, 1, nil
+		}
+
+		accepted := rm.handleAppendReply(
+			"node2",
+			1,
+			&types.AppendEntriesArgs{Term: 1},
+			&types.AppendEntriesReply{Term: 5, Success: false},
+			false,
+			time.Millisecond,
+		)
+		testutil.AssertFalse(t, accepted)
+
+		select {
+		case got := <-leaderCh:
+			testutil.AssertEqual(t, unknownNodeID, got, "higher-term AppendEntries reply must not set replying peer as leaderID")
+		case <-time.After(time.Second):
+			t.Fatal("expected CheckTermAndStepDown call")
+		}
+	})
+}
+
+func TestReplicationManager_PeerReplicationLoopTracksTerm(t *testing.T) {
+	rm, logMgr, stateMgr, networkMgr, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	logMgr.AddEntry(1, 5, []byte("e1"))
+	logMgr.AddEntry(2, 7, []byte("e2"))
+	logMgr.SetState(1, 2, 7)
+
+	stateMgr.mu.Lock()
+	stateMgr.currentTerm = 7
+	stateMgr.currentRole = types.RoleLeader
+	stateMgr.leaderID = "node1"
+	stateMgr.mu.Unlock()
+
+	term5Started := make(chan struct{})
+	releaseTerm5 := make(chan struct{})
+	term7Sent := make(chan struct{}, 1)
+
+	networkMgr.sendAppendEntriesFunc = func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+		if args.Term == 5 {
+			close(term5Started)
+			<-releaseTerm5
+			return &types.AppendEntriesReply{Term: 5, Success: false}, nil
+		}
+		if args.Term == 7 {
+			select {
+			case term7Sent <- struct{}{}:
+			default:
+			}
+			return &types.AppendEntriesReply{Term: 7, Success: true}, nil
+		}
+		return &types.AppendEntriesReply{Term: args.Term, Success: true}, nil
+	}
+
+	// Start a stalled term-5 replication loop.
+	go rm.replicateEntriesToPeer("node2", 5)
+	<-term5Started
+
+	// Trigger term-7 replication while term-5 loop is stalled.
+	done7 := make(chan struct{})
+	go func() {
+		defer close(done7)
+		rm.replicateEntriesToPeer("node2", 7)
+	}()
+
+	select {
+	case <-term7Sent:
+	case <-time.After(time.Second):
+		close(releaseTerm5)
+		t.Fatal("stalled term-5 replication loop absorbed term-7 trigger")
+	}
+
+	close(releaseTerm5)
+	select {
+	case <-done7:
+	case <-time.After(time.Second):
+		t.Fatal("term-7 replication did not finish")
+	}
+}
+
+func TestReplicationManager_StaleRejectionAndNextIndexFloor(t *testing.T) {
+	t.Run("StaleRejectionDoesNotRegressNextIndex", func(t *testing.T) {
+		rm, _, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = "node1"
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		rm.peerStates["node2"].MatchIndex = 5
+		rm.peerStates["node2"].NextIndex = 10
+		rm.mu.Unlock()
+
+		// Delayed rejection for PrevLogIndex=3 (<= MatchIndex=5 and != NextIndex-1).
+		rm.handleAppendReply(
+			"node2",
+			2,
+			&types.AppendEntriesArgs{Term: 2, PrevLogIndex: 3, PrevLogTerm: 1},
+			&types.AppendEntriesReply{Term: 2, Success: false, ConflictIndex: 2},
+			false,
+			time.Millisecond,
+		)
+
+		rm.mu.RLock()
+		nextIndex := rm.peerStates["node2"].NextIndex
+		rm.mu.RUnlock()
+		testutil.AssertEqual(t, types.Index(10), nextIndex, "stale rejection must not regress NextIndex")
+	})
+
+	t.Run("HandleLogInconsistencyFloorsAtMatchIndexPlusOne", func(t *testing.T) {
+		rm, _, _, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		peerID := types.NodeID("node2")
+		rm.mu.Lock()
+		peerState := rm.peerStates[peerID]
+		peerState.MatchIndex = 8
+		peerState.NextIndex = 12
+		rm.mu.Unlock()
+
+		rm.handleLogInconsistency(peerState, peerID, &types.AppendEntriesReply{
+			Term:          2,
+			Success:       false,
+			ConflictIndex: 3,
+		})
+		testutil.AssertEqual(t, types.Index(9), peerState.NextIndex, "NextIndex must not drop below MatchIndex+1")
+	})
+}
