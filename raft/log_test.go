@@ -1865,3 +1865,40 @@ func TestLogManager_InstallSnapshotBoundary(t *testing.T) {
 		testutil.AssertErrorIs(t, lm.InstallSnapshotBoundary(context.Background(), meta), ErrShuttingDown)
 	})
 }
+
+func TestRaftLog_LogManager_TryGetCachedTermUnlocked_NoTornReads(t *testing.T) {
+	lm, _, _ := setupLogManager(t)
+	lm.updateCachedStateLocked(3, 3)
+
+	done := make(chan struct{})
+	var tornCount atomic.Int64
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for i := range 200000 {
+			if i%2 == 0 {
+				lm.updateCachedStateLocked(4, 5)
+			} else {
+				lm.updateCachedStateLocked(3, 3)
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			wg.Wait()
+			if got := tornCount.Load(); got > 0 {
+				t.Fatalf("observed %d torn (lastIndex=3, lastTerm!=3) cached term reads", got)
+			}
+			return
+		default:
+			if term, ok := lm.tryGetCachedTermUnlocked(3); ok && term != 3 {
+				tornCount.Add(1)
+			}
+		}
+	}
+}
