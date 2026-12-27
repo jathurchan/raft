@@ -784,8 +784,7 @@ func (s *FileStorage) getLogEntriesUnlocked(
 
 	firstIdx := s.FirstLogIndex()
 	lastIdx := s.LastLogIndex()
-	clampedStart, clampedEnd, validRange := clampLogRange(start, end, firstIdx, lastIdx)
-	if !validRange {
+	if firstIdx == 0 || lastIdx == 0 || start < firstIdx || end > lastIdx+1 {
 		s.logger.Debugw(
 			"Requested range is outside log bounds",
 			"start",
@@ -801,10 +800,10 @@ func (s *FileStorage) getLogEntriesUnlocked(
 	}
 
 	if s.options.Features.EnableIndexMap {
-		return s.getEntriesViaIndexMap(ctx, clampedStart, clampedEnd)
+		return s.getEntriesViaIndexMap(ctx, start, end)
 	}
 
-	return s.getEntriesViaScan(ctx, clampedStart, clampedEnd)
+	return s.getEntriesViaScan(ctx, start, end)
 }
 
 func (s *FileStorage) getEntriesViaIndexMap(
@@ -1055,6 +1054,9 @@ func (s *FileStorage) TruncateLogSuffix(ctx context.Context, index types.Index) 
 			last,
 		)
 
+		if first == 0 && last == 0 {
+			return nil
+		}
 		if index > last+1 {
 			err := fmt.Errorf(
 				"%w: truncate suffix index %d beyond last log index %d",

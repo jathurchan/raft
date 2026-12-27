@@ -2803,9 +2803,9 @@ func TestReplicationManager_handleLogInconsistency(t *testing.T) {
 		)
 		testutil.AssertEqual(
 			t,
-			types.Index(5),
+			types.Index(3),
 			peerState.MatchIndex,
-			"Should update MatchIndex from hint",
+			"Should ignore unverified MatchIndex hint on rejection",
 		)
 	})
 
@@ -3572,6 +3572,8 @@ func TestReplicationManager_LeaderLease_AdaptsToFasterTickInterval(t *testing.T)
 
 	rm.leaderLeaseEnabled = true
 	rm.cfg.Options.ElectionTickCount = 10
+	rm.electionTicks = 10
+	rm.observedTickInterval = NominalTickInterval
 	rm.leaseDuration = 10 * NominalTickInterval / 2 // 500ms nominal
 
 	stateMgr.mu.Lock()
