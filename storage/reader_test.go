@@ -651,3 +651,68 @@ func TestReadNext_TornBodyZeroBytesReturnsCorruptedLog(t *testing.T) {
 	testutil.AssertEqual(t, int64(lengthPrefixSize), n)
 	testutil.AssertErrorIs(t, err, ErrCorruptedLog)
 }
+
+func TestReadNext_WALCRCVerificationAndLegacyCompatibility(t *testing.T) {
+	log := logger.NewNoOpLogger()
+	for _, tc := range []struct {
+		name string
+		ser  serializer
+	}{
+		{"JSON", newJsonSerializer()},
+		{"Binary", newBinarySerializer()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := newLogWriter(tc.ser, log)
+			reader := newLogEntryReader(maxEntrySizeBytes, lengthPrefixSize, tc.ser, log)
+
+			var buf bytes.Buffer
+			wf := &mockFile{
+				Reader: bytes.NewReader(nil),
+				WriteFunc: func(p []byte) (int, error) {
+					return buf.Write(p)
+				},
+			}
+			orig := types.LogEntry{Index: 7, Term: 3, Command: []byte("payload-crc")}
+			_, _, err := writer.WriteEntriesToFile(context.Background(), wf, 0, []types.LogEntry{orig})
+			testutil.RequireNoError(t, err)
+			frame := buf.Bytes()
+
+			// Round-trip succeeds.
+			got, _, err := reader.ReadNext(&mockFile{Reader: bytes.NewReader(frame)})
+			testutil.RequireNoError(t, err)
+			testutil.AssertEqual(t, orig, got)
+
+			// Bit-flip in length prefix fails CRC check (or length validation).
+			badLen := append([]byte(nil), frame...)
+			badLen[lengthPrefixSize-1] ^= 0x01
+			_, _, err = reader.ReadNext(&mockFile{Reader: bytes.NewReader(badLen)})
+			testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+
+			// Bit-flip in payload fails CRC check.
+			badPayload := append([]byte(nil), frame...)
+			badPayload[lengthPrefixSize] ^= 0x01
+			_, _, err = reader.ReadNext(&mockFile{Reader: bytes.NewReader(badPayload)})
+			testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+
+			// Bit-flip in CRC trailer fails CRC check.
+			badCRC := append([]byte(nil), frame...)
+			badCRC[len(badCRC)-1] ^= 0x01
+			_, _, err = reader.ReadNext(&mockFile{Reader: bytes.NewReader(badCRC)})
+			testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+
+			// Truncated CRC trailer fails with ErrCorruptedLog.
+			_, _, err = reader.ReadNext(&mockFile{Reader: bytes.NewReader(frame[:len(frame)-2])})
+			testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+
+			// Legacy non-CRC record (without high flag bit) still decodes cleanly.
+			rawPayload, err := tc.ser.MarshalLogEntry(orig)
+			testutil.RequireNoError(t, err)
+			legacy := make([]byte, lengthPrefixSize+len(rawPayload))
+			binary.BigEndian.PutUint32(legacy[:lengthPrefixSize], uint32(len(rawPayload)))
+			copy(legacy[lengthPrefixSize:], rawPayload)
+			legacyGot, _, err := reader.ReadNext(&mockFile{Reader: bytes.NewReader(legacy)})
+			testutil.RequireNoError(t, err)
+			testutil.AssertEqual(t, orig, legacyGot)
+		})
+	}
+}
