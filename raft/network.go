@@ -390,36 +390,44 @@ func (nm *gRPCNetworkManager) stopInternal() error {
 		}
 	}
 
-	nm.mu.RLock()
-	peerIDs := make([]types.NodeID, 0, len(nm.peerClients))
-	for id := range nm.peerClients {
-		peerIDs = append(peerIDs, id)
+	type peerConnToClose struct {
+		peerID types.NodeID
+		conn   *grpc.ClientConn
 	}
-	nm.mu.RUnlock()
+
+	nm.mu.Lock()
+	connsToClose := make([]peerConnToClose, 0, len(nm.peerClients))
+	for peerID, pc := range nm.peerClients {
+		if pc == nil {
+			continue
+		}
+		pc.mu.Lock()
+		conn := pc.conn
+		pc.conn = nil
+		pc.connected.Store(false)
+		pc.mu.Unlock()
+		if conn != nil {
+			connsToClose = append(connsToClose, peerConnToClose{peerID: peerID, conn: conn})
+		}
+	}
+	nm.mu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, id := range peerIDs {
+	for _, item := range connsToClose {
 		wg.Add(1)
-		go func(peerID types.NodeID) {
+		go func(peerID types.NodeID, conn *grpc.ClientConn) {
 			defer wg.Done()
-			nm.mu.Lock()
-			pc, exists := nm.peerClients[peerID]
-			connToClose := pc.conn // To check conn existence after getting lock
-			nm.mu.Unlock()
-
-			if exists && connToClose != nil {
-				nm.logger.Debugw("Closing client connection to peer", "peer_id", peerID)
-				if cerr := connToClose.Close(); cerr != nil {
-					nm.logger.Warnw(
-						"Error closing connection to peer",
-						"peer_id",
-						peerID,
-						"error",
-						cerr,
-					)
-				}
+			nm.logger.Debugw("Closing client connection to peer", "peer_id", peerID)
+			if cerr := conn.Close(); cerr != nil {
+				nm.logger.Warnw(
+					"Error closing connection to peer",
+					"peer_id",
+					peerID,
+					"error",
+					cerr,
+				)
 			}
-		}(id)
+		}(item.peerID, item.conn)
 	}
 	wg.Wait()
 	nm.logger.Debugw("Finished closing client connections")
