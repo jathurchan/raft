@@ -2120,6 +2120,7 @@ func (rm *replicationManager) Stop() {
 		// Mark as shutdown if not already done
 		if !rm.isShutdown.Load() {
 			rm.logger.Debugw("Setting shutdown flag", "nodeID", rm.id)
+			rm.isShutdown.Store(true)
 		}
 
 		// Clear peer states

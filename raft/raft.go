@@ -24,7 +24,7 @@ type raftNode struct {
 	id types.NodeID // Node's unique identifier
 
 	mu         *sync.RWMutex // Guards shared state
-	isShutdown atomic.Bool   // True if node is shutting down
+	isShutdown *atomic.Bool  // True if node is shutting down
 	isLeader   atomic.Bool   // Cached leadership flag for fast checking
 
 	stateMgr       StateManager

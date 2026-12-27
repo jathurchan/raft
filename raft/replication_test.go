@@ -1923,6 +1923,9 @@ func TestReplicationManager_Stop(t *testing.T) {
 
 		rm.Stop()
 
+		// Verify shutdown flag is set
+		testutil.AssertTrue(t, rm.isShutdown.Load())
+
 		// Verify cleanup
 		rm.mu.RLock()
 		testutil.AssertEqual(t, 0, len(rm.peerStates))
