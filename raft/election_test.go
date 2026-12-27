@@ -1240,7 +1240,9 @@ func TestBecomeLeader_StepsDownWithoutHoldingSharedMutex(t *testing.T) {
 				// The real BecomeFollower takes the shared mutex.
 				steppedDown = true
 				testutil.AssertEqual(t, types.Term(3), term)
-				testutil.AssertTrue(t, em.mu.TryLock(), "shared mutex must not be held")
+				if !em.mu.TryLock() {
+					t.Fatal("shared mutex must not be held")
+				}
 				em.mu.Unlock()
 			}
 
