@@ -829,3 +829,25 @@ func TestLogAppenderRollbackPerformed(t *testing.T) {
 		"Expected 'rolling back write operation' message to be logged",
 	)
 }
+
+func TestLogWriter_WritesEntryInSingleWriteCall(t *testing.T) {
+	var writeCalls int
+	var written []byte
+	f := &mockFile{
+		Reader: bytes.NewReader(nil),
+		WriteFunc: func(p []byte) (int, error) {
+			writeCalls++
+			written = append(written, p...)
+			return len(p), nil
+		},
+	}
+
+	writer := newLogWriter(newBinarySerializer(), logger.NewNoOpLogger())
+	entries := []types.LogEntry{{Index: 1, Term: 1, Command: []byte("hello")}}
+
+	offsets, finalOffset, err := writer.WriteEntriesToFile(context.Background(), f, 0, entries)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, 1, writeCalls, "expected length prefix and payload in a single Write call")
+	testutil.AssertLen(t, offsets, 1)
+	testutil.AssertEqual(t, int64(len(written)), finalOffset)
+}

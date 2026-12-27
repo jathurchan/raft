@@ -627,3 +627,27 @@ func TestLogEntryReaderIntegration(t *testing.T) {
 		testutil.AssertEqual(t, context.Canceled, err)
 	})
 }
+
+func TestReadNext_TornPrefixReturnsCorruptedLog(t *testing.T) {
+	reader := newLogEntryReader(maxEntrySizeBytes, lengthPrefixSize, newJsonSerializer(), logger.NewNoOpLogger())
+
+	for _, partialLen := range []int{1, 2, 3} {
+		partial := make([]byte, partialLen)
+		partial[0] = 0x10
+		f := &mockFile{Reader: bytes.NewReader(partial)}
+		_, n, err := reader.ReadNext(f)
+		testutil.AssertEqual(t, int64(partialLen), n)
+		testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+	}
+}
+
+func TestReadNext_TornBodyZeroBytesReturnsCorruptedLog(t *testing.T) {
+	reader := newLogEntryReader(maxEntrySizeBytes, lengthPrefixSize, newJsonSerializer(), logger.NewNoOpLogger())
+	buf := make([]byte, lengthPrefixSize)
+	binary.BigEndian.PutUint32(buf, 16)
+	f := &mockFile{Reader: bytes.NewReader(buf)}
+
+	_, n, err := reader.ReadNext(f)
+	testutil.AssertEqual(t, int64(lengthPrefixSize), n)
+	testutil.AssertErrorIs(t, err, ErrCorruptedLog)
+}
