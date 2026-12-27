@@ -366,6 +366,8 @@ func (em *electionManager) ResetTimerOnHeartbeat() {
 		return
 	}
 
+	em.electionState.Store(int32(ElectionStateIdle))
+	em.resetVoteTracking(0)
 	em.resetElectionTimeoutPeriod()
 
 	em.timerMu.Lock()
@@ -480,6 +482,10 @@ func (em *electionManager) defaultHandleElectionTimeout(ctx context.Context) {
 	em.resetElectionTimeoutPeriod()
 
 	if em.preVoteEnabled && !em.runPreVote(ctx, currentTerm) {
+		if _, roleNow, _ := em.stateMgr.GetState(); roleNow == types.RoleFollower {
+			em.electionState.Store(int32(ElectionStateIdle))
+			em.resetVoteTracking(0)
+		}
 		return
 	}
 
@@ -548,6 +554,8 @@ func (em *electionManager) runPreVote(ctx context.Context, currentTerm types.Ter
 						"error", err,
 						"nodeID", em.id)
 				}
+				em.electionState.Store(int32(ElectionStateIdle))
+				em.resetVoteTracking(0)
 				return false
 			}
 			if result.reply.VoteGranted {

@@ -459,6 +459,7 @@ func (r *raftNode) AppendEntries(
 		return &types.AppendEntriesReply{Term: term, Success: false}, ErrShuttingDown
 	}
 
+	_, roleBefore, _ := r.stateMgr.GetState()
 	startTime := r.clock.Now()
 	reply, err := r.replicationMgr.HandleAppendEntries(ctx, args)
 
@@ -468,6 +469,9 @@ func (r *raftNode) AppendEntries(
 			r.electionMgr.ResetTimerOnHeartbeat()
 		}
 	} else {
+		if _, roleAfter, _ := r.stateMgr.GetState(); roleBefore == types.RoleCandidate && roleAfter == types.RoleFollower {
+			r.electionMgr.ResetTimerOnHeartbeat()
+		}
 		r.metrics.IncCounter("raft_append_entries_errors_total")
 	}
 
@@ -499,6 +503,7 @@ func (r *raftNode) InstallSnapshot(
 		return &types.InstallSnapshotReply{Term: term}, ErrShuttingDown
 	}
 
+	_, roleBefore, _ := r.stateMgr.GetState()
 	startTime := r.clock.Now()
 	reply, err := r.snapshotMgr.HandleInstallSnapshot(ctx, args)
 
@@ -508,6 +513,9 @@ func (r *raftNode) InstallSnapshot(
 			r.electionMgr.ResetTimerOnHeartbeat()
 		}
 	} else {
+		if _, roleAfter, _ := r.stateMgr.GetState(); roleBefore == types.RoleCandidate && roleAfter == types.RoleFollower {
+			r.electionMgr.ResetTimerOnHeartbeat()
+		}
 		r.metrics.IncCounter("raft_install_snapshot_errors_total")
 	}
 
