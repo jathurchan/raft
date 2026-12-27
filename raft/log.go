@@ -180,6 +180,13 @@ type LogManager interface {
 	RestoreFromSnapshotUnsafe(ctx context.Context, meta types.SnapshotMetadata) error
 }
 
+// cachedLastLogState holds the cached last log index and term as an immutable pair
+// so concurrent readers never observe a torn (lastIndex, lastTerm) combination.
+type cachedLastLogState struct {
+	index types.Index
+	term  types.Term
+}
+
 // logManager implements the LogManager interface.
 // It provides thread-safe access to log operations and maintains cached in-memory state
 // (lastIndex, lastTerm) for performance, synchronized with persistent storage.
@@ -193,8 +200,18 @@ type logManager struct {
 	metrics Metrics
 	storage storage.Storage
 
-	lastIndex atomic.Uint64 // Cached index of the latest log entry.
-	lastTerm  atomic.Uint64 // Cached term of the latest log entry.
+	lastState atomic.Pointer[cachedLastLogState] // Cached (index, term) of the latest log entry.
+}
+
+func (lm *logManager) loadLastState() cachedLastLogState {
+	if s := lm.lastState.Load(); s != nil {
+		return *s
+	}
+	return cachedLastLogState{}
+}
+
+func (lm *logManager) storeLastState(index types.Index, term types.Term) {
+	lm.lastState.Store(&cachedLastLogState{index: index, term: term})
 }
 
 // NewLogManager creates and initializes a new LogManager instance.
@@ -286,7 +303,7 @@ func (lm *logManager) Initialize(ctx context.Context) error {
 // GetLastIndexUnsafe returns the cached last index.
 // Assumes lm.mu.RLock() is held
 func (lm *logManager) GetLastIndexUnsafe() types.Index {
-	lastIdx := types.Index(lm.lastIndex.Load())
+	lastIdx := lm.loadLastState().index
 	lm.logger.Debugw("GetLastIndexUnsafe called",
 		"lastIndex", lastIdx,
 		"nodeID", lm.id)
@@ -296,7 +313,7 @@ func (lm *logManager) GetLastIndexUnsafe() types.Index {
 // GetLastTermUnsafe returns the cached last term.
 // Assumes lm.mu.RLock() is held
 func (lm *logManager) GetLastTermUnsafe() types.Term {
-	lastTerm := types.Term(lm.lastTerm.Load())
+	lastTerm := lm.loadLastState().term
 	lm.logger.Debugw("GetLastTermUnsafe called",
 		"lastTerm", lastTerm,
 		"nodeID", lm.id)
@@ -310,15 +327,14 @@ func (lm *logManager) GetConsistentLastState() (types.Index, types.Term) {
 	lm.mu.RLock()
 	defer lm.mu.RUnlock()
 
-	lastIdx := lm.lastIndex.Load()
-	lastTerm := lm.lastTerm.Load()
+	s := lm.loadLastState()
 
 	lm.logger.Debugw("GetConsistentLastState called",
-		"lastIndex", lastIdx,
-		"lastTerm", lastTerm,
+		"lastIndex", s.index,
+		"lastTerm", s.term,
 		"nodeID", lm.id)
 
-	return types.Index(lastIdx), types.Term(lastTerm)
+	return s.index, s.term
 }
 
 // GetFirstIndex returns the current first log index from storage.
@@ -481,9 +497,8 @@ func (lm *logManager) tryGetCachedTerm(index types.Index) (types.Term, bool) {
 // and returns the cached term if available and valid (term > 0).
 // Assumes lm.mu.RLock() is held.
 func (lm *logManager) tryGetCachedTermUnlocked(index types.Index) (types.Term, bool) {
-	lastIdx := lm.GetLastIndexUnsafe()
-	lastTerm := lm.GetLastTermUnsafe()
-	return tryGetCachedTermCommon(index, lastIdx, lastTerm)
+	s := lm.loadLastState()
+	return tryGetCachedTermCommon(index, s.index, s.term)
 }
 
 // tryGetCachedTermCommon checks if the given index matches the provided cached index and term,
@@ -855,8 +870,7 @@ func (lm *logManager) appendEntriesInternal(ctx context.Context, entries []types
 // Requires holding the lm.mu write lock.
 // Returns the current first index from storage.
 func (lm *logManager) syncLogStateFromAppendLocked(lastAppendedEntry types.LogEntry) types.Index {
-	lm.lastIndex.Store(uint64(lastAppendedEntry.Index))
-	lm.lastTerm.Store(uint64(lastAppendedEntry.Term))
+	lm.storeLastState(lastAppendedEntry.Index, lastAppendedEntry.Term)
 
 	firstIndex := lm.storage.FirstLogIndex()
 	lm.logger.Debugw("syncLogStateFromAppendLocked: updated cached state",
@@ -1657,8 +1671,7 @@ func (lm *logManager) updateCachedStateAndGetFirstLocked(
 
 // updateCachedStateLocked assumes the caller holds lm.mu.
 func (lm *logManager) updateCachedStateLocked(index types.Index, term types.Term) {
-	lm.lastIndex.Store(uint64(index))
-	lm.lastTerm.Store(uint64(term))
+	lm.storeLastState(index, term)
 	lm.logger.Debugw("updateCachedStateLocked: cache updated",
 		"index", index,
 		"term", term,
@@ -1721,8 +1734,9 @@ func (lm *logManager) GetLogStateForDebugging() LogDebugState {
 
 	firstIndex := lm.storage.FirstLogIndex()
 	storageLastIndex := lm.storage.LastLogIndex()
-	cachedLastIndex := types.Index(lm.lastIndex.Load())
-	cachedLastTerm := types.Term(lm.lastTerm.Load())
+	cached := lm.loadLastState()
+	cachedLastIndex := cached.index
+	cachedLastTerm := cached.term
 
 	// Calculate log size
 	logSize := 0
@@ -1832,11 +1846,12 @@ func (lm *logManager) RestoreFromSnapshotUnsafe(
 func (lm *logManager) restoreFromSnapshotInternal(
 	meta types.SnapshotMetadata,
 ) error {
+	oldState := lm.loadLastState()
 	lm.logger.Infow("restoreFromSnapshotInternal: updating log state from snapshot",
 		"snapshotIndex", meta.LastIncludedIndex,
 		"snapshotTerm", meta.LastIncludedTerm,
-		"previousCachedIndex", lm.lastIndex.Load(),
-		"previousCachedTerm", lm.lastTerm.Load(),
+		"previousCachedIndex", oldState.index,
+		"previousCachedTerm", oldState.term,
 		"nodeID", lm.id)
 
 	if meta.LastIncludedIndex == 0 {
@@ -1846,21 +1861,19 @@ func (lm *logManager) restoreFromSnapshotInternal(
 		return fmt.Errorf("invalid snapshot metadata: LastIncludedTerm cannot be 0")
 	}
 
-	oldLastIndex := lm.lastIndex.Load()
-	oldLastTerm := lm.lastTerm.Load()
-
 	lm.updateCachedStateLocked(meta.LastIncludedIndex, meta.LastIncludedTerm)
 
 	currentFirstIndex := lm.storage.FirstLogIndex()
 	currentLastIndex := lm.storage.LastLogIndex()
+	newState := lm.loadLastState()
 
 	lm.logger.Infow("restoreFromSnapshotInternal: state updated",
 		"snapshotIndex", meta.LastIncludedIndex,
 		"snapshotTerm", meta.LastIncludedTerm,
-		"oldCachedIndex", oldLastIndex,
-		"oldCachedTerm", oldLastTerm,
-		"newCachedIndex", lm.lastIndex.Load(),
-		"newCachedTerm", lm.lastTerm.Load(),
+		"oldCachedIndex", oldState.index,
+		"oldCachedTerm", oldState.term,
+		"newCachedIndex", newState.index,
+		"newCachedTerm", newState.term,
 		"storageFirstIndex", currentFirstIndex,
 		"storageLastIndex", currentLastIndex,
 		"nodeID", lm.id)
