@@ -1336,11 +1336,12 @@ func TestProcessSnapshotReply_HigherTermDoesNotHoldSharedMutex(t *testing.T) {
 	sm, _, stateMgr, _, _ := setupSnapshotManager(t)
 
 	steppedDown := false
-	stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) {
+	stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) error {
 		// The real BecomeFollower takes the shared mutex.
 		steppedDown = true
 		testutil.AssertTrue(t, sm.mu.TryLock(), "shared mutex must not be held")
 		sm.mu.Unlock()
+		return nil
 	}
 
 	sm.processSnapshotReply(
