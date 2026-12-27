@@ -1200,8 +1200,12 @@ func (nm *gRPCNetworkManager) ResetConnection(ctx context.Context, peerID types.
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
+	if nm.isShutdown.Load() {
+		return ErrShuttingDown
+	}
+
 	pc, exists := nm.peerClients[peerID]
-	if !exists {
+	if !exists || pc == nil {
 		// If no connection state exists, create it. This will trigger a connection attempt.
 		_, err := nm.getOrCreatePeerClientLocked(ctx, peerID)
 		return err
@@ -1228,11 +1232,15 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClient(
 	ctx context.Context,
 	peerID types.NodeID,
 ) (*peerConnection, error) {
+	if nm.isShutdown.Load() {
+		return nil, ErrShuttingDown
+	}
+
 	nm.mu.RLock()
 	client, exists := nm.peerClients[peerID]
 	nm.mu.RUnlock()
 
-	if exists && client.hasConn() {
+	if exists && client != nil && client.hasConn() {
 		return client, nil
 	}
 
@@ -1246,8 +1254,12 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 	ctx context.Context,
 	peerID types.NodeID,
 ) (*peerConnection, error) {
+	if nm.isShutdown.Load() {
+		return nil, ErrShuttingDown
+	}
+
 	client, exists := nm.peerClients[peerID]
-	if exists && client.hasConn() {
+	if exists && client != nil && client.hasConn() {
 		return client, nil // Another goroutine connected it
 	}
 
@@ -1256,7 +1268,7 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 		return nil, fmt.Errorf("peer %s not found in configuration: %w", peerID, ErrPeerNotFound)
 	}
 
-	if !exists {
+	if !exists || client == nil {
 		client = &peerConnection{id: peerID, addr: peerCfg.Address}
 		nm.peerClients[peerID] = client
 	}
@@ -1272,6 +1284,10 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 func (nm *gRPCNetworkManager) connectToPeerLocked(
 	client *peerConnection,
 ) error {
+	if nm.isShutdown.Load() {
+		return ErrShuttingDown
+	}
+
 	client.mu.Lock()
 	defer client.mu.Unlock()
 
