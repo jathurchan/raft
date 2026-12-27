@@ -610,11 +610,12 @@ func (em *electionManager) processVoteReply(
 		return
 	}
 
-	if reply.Term > originatorTerm {
+	currentTerm, currentRole, _ := em.stateMgr.GetState()
+	if reply.Term > currentTerm {
 		em.logger.Infow("Received higher term in vote reply, stepping down",
 			"from", fromPeerID,
 			"replyTerm", reply.Term,
-			"currentTerm", originatorTerm,
+			"currentTerm", currentTerm,
 			"nodeID", em.id)
 
 		ctx, cancel := context.WithTimeout(context.Background(), stateTransitionTimeout)
@@ -622,6 +623,16 @@ func (em *electionManager) processVoteReply(
 		em.stateMgr.CheckTermAndStepDown(ctx, reply.Term, fromPeerID)
 		em.resetElectionState("higher term in vote reply")
 		em.recordElectionFailure()
+		return
+	}
+
+	if currentRole != types.RoleCandidate || currentTerm != voteTerm {
+		em.logger.Debugw("Ignoring stale vote reply",
+			"from", fromPeerID,
+			"voteTerm", voteTerm,
+			"currentTerm", currentTerm,
+			"currentRole", currentRole.String(),
+			"nodeID", em.id)
 		return
 	}
 
@@ -641,19 +652,10 @@ func (em *electionManager) processVoteReply(
 			"from", fromPeerID,
 			"nodeID", em.id,
 			"totalAttempts", totalAttempts)
+		return
 	}
 
-	em.recordVote(fromPeerID, reply.VoteGranted)
-
-	if em.hasQuorum() {
-		currentTerm, currentRole, _ := em.stateMgr.GetState()
-		if currentRole == types.RoleLeader && currentTerm == voteTerm {
-			em.logger.Debugw("Already leader, ignoring redundant quorum achievement",
-				"nodeID", em.id,
-				"term", voteTerm)
-			return
-		}
-
+	if em.recordVoteForTerm(fromPeerID, voteTerm, true) {
 		em.logger.Infow("Vote quorum achieved, becoming leader",
 			"nodeID", em.id,
 			"term", voteTerm,
@@ -713,7 +715,7 @@ func (em *electionManager) defaultStartElection(ctx context.Context) {
 	em.logger.Infow("Recording self-vote",
 		"nodeID", em.id,
 		"term", newTerm)
-	em.recordVote(em.id, true)
+	em.recordVoteForTerm(em.id, newTerm, true)
 
 	args := &types.RequestVoteArgs{
 		Term:         newTerm,
@@ -864,25 +866,56 @@ func (em *electionManager) resetVoteTracking(term types.Term) {
 		"quorumSize", em.quorumSize)
 }
 
-// recordVote records a real vote response
+// recordVote records a real vote response for the active vote tracking term.
 func (em *electionManager) recordVote(from types.NodeID, granted bool) {
+	em.voteMu.Lock()
+	defer em.voteMu.Unlock()
+
+	em.recordVoteLocked(from, em.voteTerm, granted)
+}
+
+// recordVoteForTerm records a vote only if term matches the active vote tracking term,
+// returning whether quorum has been reached.
+func (em *electionManager) recordVoteForTerm(
+	from types.NodeID,
+	term types.Term,
+	granted bool,
+) bool {
+	em.voteMu.Lock()
+	defer em.voteMu.Unlock()
+
+	return em.recordVoteLocked(from, term, granted)
+}
+
+// recordVoteLocked records a vote response while em.voteMu is held.
+func (em *electionManager) recordVoteLocked(
+	from types.NodeID,
+	term types.Term,
+	granted bool,
+) bool {
 	if !granted {
 		em.logger.Debugw("Vote not granted, not recording",
 			"from", from,
 			"nodeID", em.id,
 			"term", em.voteTerm)
-		return
+		return false
 	}
 
-	em.voteMu.Lock()
-	defer em.voteMu.Unlock()
+	if term != em.voteTerm {
+		em.logger.Debugw("Ignoring stale vote for wrong term",
+			"from", from,
+			"nodeID", em.id,
+			"voteTerm", term,
+			"activeVoteTerm", em.voteTerm)
+		return false
+	}
 
 	if em.votesReceived[from] {
 		em.logger.Debugw("Vote already recorded from this peer",
 			"from", from,
 			"nodeID", em.id,
 			"term", em.voteTerm)
-		return
+		return em.voteCount >= em.quorumSize
 	}
 
 	em.logger.Debugw(
@@ -910,14 +943,16 @@ func (em *electionManager) recordVote(from types.NodeID, granted bool) {
 		em.voteTerm,
 	)
 
+	hasQuorum := em.voteCount >= em.quorumSize
 	em.logger.Infow("Real vote recorded - DETAILED",
 		"from", from,
 		"nodeID", em.id,
 		"voteCount", em.voteCount,
 		"quorumSize", em.quorumSize,
-		"hasQuorum", em.voteCount >= em.quorumSize,
+		"hasQuorum", hasQuorum,
 		"term", em.voteTerm,
 		"allVoters", em.getVotersList())
+	return hasQuorum
 }
 
 // hasQuorum checks if we have enough votes to become leader with enhanced logging

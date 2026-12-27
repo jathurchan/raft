@@ -1263,6 +1263,29 @@ func TestProcessVoteReply_StaleTermDoesNotCauseSplitBrain(t *testing.T) {
 			"Expected role to remain follower",
 		)
 	})
+
+	t.Run("RecordVoteForTermRejectsMismatchedTermAndDeniedVote", func(t *testing.T) {
+		em, _, _, _, _, _, _ := createTestElectionManager(t)
+		em.quorumSize = 2
+		em.resetVoteTracking(3)
+
+		testutil.AssertFalse(
+			t,
+			em.recordVoteForTerm("node2", 2, true),
+			"Expected stale-term grant to be rejected by recordVoteForTerm",
+		)
+		testutil.AssertFalse(
+			t,
+			em.recordVoteForTerm("node2", 3, false),
+			"Expected denied vote to return false from recordVoteForTerm",
+		)
+		testutil.AssertEqual(
+			t,
+			0,
+			em.voteCount,
+			"Expected vote count to remain 0 after stale and denied votes",
+		)
+	})
 }
 
 func TestRecordElectionFailure(t *testing.T) {
