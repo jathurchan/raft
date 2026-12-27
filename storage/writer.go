@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 
 	"github.com/jathurchan/raft/logger"
@@ -50,7 +51,6 @@ func (w *defaultLogWriter) WriteEntriesToFile(
 ) ([]types.IndexOffsetPair, int64, error) {
 	offsets := make([]types.IndexOffsetPair, 0, len(entries))
 	pos := startOffset
-	lenBuf := make([]byte, lengthPrefixSize)
 
 	for i, entry := range entries {
 		// Periodically check for context cancellation to avoid excessive overhead
@@ -69,7 +69,7 @@ func (w *defaultLogWriter) WriteEntriesToFile(
 			Offset: pos,
 		})
 
-		newPos, err := w.writeEntryToFile(f, entry, pos, lenBuf)
+		newPos, err := w.writeEntryToFile(f, entry, pos)
 		if err != nil {
 			w.logger.Errorw("Failed to write log entry",
 				"index", entry.Index,
@@ -93,13 +93,13 @@ func (w *defaultLogWriter) WriteEntriesToFile(
 	return offsets, pos, nil
 }
 
-// writeEntryToFile serializes and writes a single entry with a 4-byte length prefix.
+// writeEntryToFile serializes and writes a single entry framed with a 4-byte length prefix
+// (with walCRCFlag set) and a trailing 4-byte IEEE CRC32 checksum covering [prefix | payload].
 // Returns new offset after the write or an error on failure.
 func (w *defaultLogWriter) writeEntryToFile(
 	f file,
 	entry types.LogEntry,
 	pos int64,
-	lenBuf []byte,
 ) (int64, error) {
 	data, err := w.serializer.MarshalLogEntry(entry)
 	if err != nil {
@@ -119,9 +119,11 @@ func (w *defaultLogWriter) writeEntryToFile(
 		)
 	}
 
-	frame := make([]byte, lengthPrefixSize+len(data))
-	binary.BigEndian.PutUint32(frame[:lengthPrefixSize], uint32(len(data)))
-	copy(frame[lengthPrefixSize:], data)
+	frameLen := lengthPrefixSize + len(data)
+	frame := make([]byte, frameLen+walCRCSize)
+	binary.BigEndian.PutUint32(frame[:lengthPrefixSize], uint32(len(data))|walCRCFlag)
+	copy(frame[lengthPrefixSize:frameLen], data)
+	binary.BigEndian.PutUint32(frame[frameLen:], crc32.ChecksumIEEE(frame[:frameLen]))
 
 	n, err := f.Write(frame)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 
 	"github.com/jathurchan/raft/logger"
@@ -84,7 +85,9 @@ func (r *defaultLogEntryReader) ReadNext(file file) (types.LogEntry, int64, erro
 		return types.LogEntry{}, bytesRead, err
 	}
 
-	length := binary.BigEndian.Uint32(lenBuf)
+	rawLength := binary.BigEndian.Uint32(lenBuf)
+	hasCRC := (rawLength & walCRCFlag) != 0
+	length := rawLength &^ walCRCFlag
 	if length == 0 || length > uint32(r.maxSize) {
 		r.logger.Warnw("Invalid log entry length",
 			"length", length,
@@ -93,22 +96,40 @@ func (r *defaultLogEntryReader) ReadNext(file file) (types.LogEntry, int64, erro
 			ErrCorruptedLog, length, r.maxSize)
 	}
 
-	data := make([]byte, length)
-	m, err := file.ReadFull(data)
+	readLen := int(length)
+	if hasCRC {
+		readLen += walCRCSize
+	}
+
+	buf := make([]byte, readLen)
+	m, err := file.ReadFull(buf)
 	bytesRead += int64(m)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			r.logger.Warnw("Torn log entry body detected", "bytesRead", m, "expected", length)
+			r.logger.Warnw("Torn log entry body detected", "bytesRead", m, "expected", readLen)
 			return types.LogEntry{}, bytesRead, fmt.Errorf(
 				"%w: truncated entry body (%d/%d bytes): %w",
 				ErrCorruptedLog,
 				m,
-				length,
+				readLen,
 				err,
 			)
 		}
 		r.logger.Errorw("Error reading log entry body", "error", err, "bytesRead", bytesRead)
 		return types.LogEntry{}, bytesRead, err
+	}
+
+	data := buf
+	if hasCRC {
+		data = buf[:length]
+		storedCRC := binary.BigEndian.Uint32(buf[length:])
+		crc := crc32.NewIEEE()
+		_, _ = crc.Write(lenBuf)
+		_, _ = crc.Write(data)
+		if crc.Sum32() != storedCRC {
+			r.logger.Warnw("WAL entry CRC mismatch", "length", length)
+			return types.LogEntry{}, bytesRead, fmt.Errorf("%w: entry CRC mismatch", ErrCorruptedLog)
+		}
 	}
 
 	entry, err := r.serializer.UnmarshalLogEntry(data)

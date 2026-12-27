@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"testing"
 	"time"
 
@@ -616,19 +617,25 @@ func TestLogWriterWithJSONSerializer(t *testing.T) {
 		// Read back the data
 		data := buffer.Bytes()
 
-		// Verify data format (4-byte length prefix followed by JSON data)
+		// Verify data format (4-byte length prefix with CRC flag, JSON data, 4-byte CRC32)
 		testutil.AssertEqual(t, lengthPrefixSize, 4)
-		testutil.AssertTrue(t, len(data) > 4)
+		testutil.AssertTrue(t, len(data) > 4+walCRCSize)
 
 		// Extract length prefix
-		prefix := data[:4]
-		entryLen := int(binary.BigEndian.Uint32(prefix))
+		rawLen := binary.BigEndian.Uint32(data[:4])
+		testutil.AssertTrue(t, rawLen&walCRCFlag != 0, "expected walCRCFlag to be set")
+		entryLen := int(rawLen &^ walCRCFlag)
 
 		// Verify length matches actual data length
-		testutil.AssertEqual(t, entryLen, len(data)-4)
+		testutil.AssertEqual(t, entryLen, len(data)-4-walCRCSize)
+
+		// Verify trailing CRC32
+		wantCRC := crc32.ChecksumIEEE(data[:4+entryLen])
+		gotCRC := binary.BigEndian.Uint32(data[4+entryLen:])
+		testutil.AssertEqual(t, wantCRC, gotCRC)
 
 		// Unmarshal the JSON data
-		entryData := data[4:]
+		entryData := data[4 : 4+entryLen]
 		entry, err := serializer.UnmarshalLogEntry(entryData)
 		testutil.AssertNoError(t, err)
 
@@ -671,19 +678,25 @@ func TestLogWriterWithBinarySerializer(t *testing.T) {
 		// Read back the data
 		data := buffer.Bytes()
 
-		// Verify data format (4-byte length prefix followed by binary data)
+		// Verify data format (4-byte length prefix with CRC flag, binary data, 4-byte CRC32)
 		testutil.AssertEqual(t, lengthPrefixSize, 4)
-		testutil.AssertTrue(t, len(data) > 4)
+		testutil.AssertTrue(t, len(data) > 4+walCRCSize)
 
 		// Extract length prefix
-		prefix := data[:4]
-		entryLen := int(binary.BigEndian.Uint32(prefix))
+		rawLen := binary.BigEndian.Uint32(data[:4])
+		testutil.AssertTrue(t, rawLen&walCRCFlag != 0, "expected walCRCFlag to be set")
+		entryLen := int(rawLen &^ walCRCFlag)
 
 		// Verify length matches actual data length
-		testutil.AssertEqual(t, entryLen, len(data)-4)
+		testutil.AssertEqual(t, entryLen, len(data)-4-walCRCSize)
+
+		// Verify trailing CRC32
+		wantCRC := crc32.ChecksumIEEE(data[:4+entryLen])
+		gotCRC := binary.BigEndian.Uint32(data[4+entryLen:])
+		testutil.AssertEqual(t, wantCRC, gotCRC)
 
 		// Unmarshal the binary data
-		entryData := data[4:]
+		entryData := data[4 : 4+entryLen]
 		entry, err := serializer.UnmarshalLogEntry(entryData)
 		testutil.AssertNoError(t, err)
 

@@ -196,12 +196,16 @@ func newSnapshotReader(
 	serializer serializer,
 	logger logger.Logger,
 	dir string,
+	enableChunkedIO bool,
+	chunkSize int,
 ) snapshotReader {
 	return &defaultSnapshotReader{
-		fs:         fs,
-		serializer: serializer,
-		logger:     logger.WithComponent("snapshotreader"),
-		dir:        dir,
+		fs:              fs,
+		serializer:      serializer,
+		logger:          logger.WithComponent("snapshotreader"),
+		dir:             dir,
+		enableChunkedIO: enableChunkedIO,
+		chunkSize:       chunkSize,
 	}
 }
 
