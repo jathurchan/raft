@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ func createTestRaftNode(
 	return &raftNode{
 		id:                  nodeID,
 		mu:                  mu,
+		isShutdown:          &atomic.Bool{},
 		stateMgr:            stateMgr,
 		logMgr:              logMgr,
 		electionMgr:         electionMgr,

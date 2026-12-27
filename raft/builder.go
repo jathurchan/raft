@@ -104,6 +104,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 	node := &raftNode{
 		id:                  b.config.ID,
 		mu:                  mu,
+		isShutdown:          shutdownFlag,
 		logger:              log,
 		clock:               b.clock,
 		applier:             b.applier,

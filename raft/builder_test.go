@@ -355,6 +355,29 @@ func TestRaftNodeBuilder_BuildSucceedsWithAllComponents(t *testing.T) {
 	if raft == nil {
 		t.Error("Expected non-nil Raft instance")
 	}
+
+	rn, ok := raft.(*raftNode)
+	if !ok {
+		t.Fatalf("Expected *raftNode, got %T", raft)
+	}
+	if rn.isShutdown == nil {
+		t.Fatal("Expected raftNode.isShutdown to be non-nil")
+	}
+	if rn.stateMgr.(*stateManager).isShutdown != rn.isShutdown {
+		t.Error("Expected stateManager to share raftNode.isShutdown")
+	}
+	if rn.logMgr.(*logManager).isShutdown != rn.isShutdown {
+		t.Error("Expected logManager to share raftNode.isShutdown")
+	}
+	if rn.snapshotMgr.(*snapshotManager).isShutdown != rn.isShutdown {
+		t.Error("Expected snapshotManager to share raftNode.isShutdown")
+	}
+	if rn.replicationMgr.(*replicationManager).isShutdown != rn.isShutdown {
+		t.Error("Expected replicationManager to share raftNode.isShutdown")
+	}
+	if rn.electionMgr.(*electionManager).isShutdown != rn.isShutdown {
+		t.Error("Expected electionManager to share raftNode.isShutdown")
+	}
 }
 
 func TestRaftNodeBuilder_BuildWithTimeoutDefaults(t *testing.T) {
