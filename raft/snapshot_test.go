@@ -386,7 +386,7 @@ func TestRaftSnapshot_MaybeTruncateLog_LogsWarningOnFailure(t *testing.T) {
 		return fmt.Errorf("fail to truncate")
 	}
 
-	sm.maybeTruncateLog(context.Background(), 10)
+	sm.maybeTruncateLog(context.Background(), types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 1})
 
 	if !wasCalled {
 		t.Errorf("Expected truncatePrefixFunc to be called")
@@ -883,7 +883,7 @@ func TestRaftSnapshot_SnapshotManager_MaybeTriggerLogCompaction(t *testing.T) {
 			snapshotMeta:          baseSnapshotMeta,
 			logLastIndex:          20,
 			expectTruncate:        true,
-			expectedTruncateIndex: 11, // baseSnapshotMeta.LastIncludedIndex + 1
+			expectedTruncateIndex: 10, // Keeps the entry at the snapshot index
 		},
 		{
 			name:                  "CompactionTriggered_ExactEntries",
@@ -891,7 +891,7 @@ func TestRaftSnapshot_SnapshotManager_MaybeTriggerLogCompaction(t *testing.T) {
 			snapshotMeta:          baseSnapshotMeta,
 			logLastIndex:          15, // entriesAfterSnapshot = 15 - 10 = 5. 5 >= 5.
 			expectTruncate:        true,
-			expectedTruncateIndex: 11,
+			expectedTruncateIndex: 10,
 		},
 		{
 			name:             "CompactionNotTriggered_NotEnoughEntries",
@@ -923,7 +923,7 @@ func TestRaftSnapshot_SnapshotManager_MaybeTriggerLogCompaction(t *testing.T) {
 			},
 			logLastIndex:          5, // entriesAfterSnapshot = 5 - 0 = 5. 5 >= 3.
 			expectTruncate:        true,
-			expectedTruncateIndex: 1, // 0 + 1
+			expectedTruncateIndex: 0,
 		},
 		{
 			name:             "CompactionNotTriggered_LogEndsAtSnapshotIndex",
@@ -938,7 +938,7 @@ func TestRaftSnapshot_SnapshotManager_MaybeTriggerLogCompaction(t *testing.T) {
 			snapshotMeta:          baseSnapshotMeta,
 			logLastIndex:          20,
 			expectTruncate:        true, // It will be called
-			expectedTruncateIndex: 11,
+			expectedTruncateIndex: 10,
 			truncateShouldError:   true, // Simulate logMgr.TruncatePrefix error
 		},
 	}
@@ -1299,3 +1299,4 @@ func TestRaftSnapshot_HandleInstall_RejectsShutdownAndStale(t *testing.T) {
 		testutil.AssertEqual(t, types.Term(5), reply.Term)
 	})
 }
+
