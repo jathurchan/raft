@@ -65,7 +65,7 @@ func TestSnapshotWriterSuccess(t *testing.T) {
 	testutil.AssertEqual(t, metadata, parsedMeta)
 	dataBytes, err := fs.ReadFile(dataPath)
 	testutil.AssertNoError(t, err)
-	testutil.AssertEqual(t, snapshotData, dataBytes)
+	testutil.AssertEqual(t, encodeSnapshotPayload(metadata, snapshotData), dataBytes)
 }
 
 // TestSnapshotWriterChunkedIO tests that the writer correctly handles chunked I/O for large snapshots
@@ -136,7 +136,7 @@ func TestSnapshotWriterChunkedIO(t *testing.T) {
 	for _, chunk := range writtenChunks {
 		reconstructed = append(reconstructed, chunk...)
 	}
-	testutil.AssertEqual(t, largeData, reconstructed)
+	testutil.AssertEqual(t, encodeSnapshotPayload(metadata, largeData), reconstructed)
 
 	exists, err := fs.Exists(dataPath)
 	testutil.AssertNoError(t, err)
@@ -910,6 +910,16 @@ func TestCleanupAfterPartialWrite(t *testing.T) {
 		return fs.defaultRename(oldPath, newPath)
 	}
 
+	// Simulate temp data missing after rename failure so rollback removes committed metadata.
+	fs.ExistsFunc = func(name string) (bool, error) {
+		if name == dataTmpPath {
+			return false, nil
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		_, ok := fs.files[name]
+		return ok, nil
+	}
 	var removedFiles []string
 	fs.RemoveFunc = func(name string) error {
 		removedFiles = append(removedFiles, name)

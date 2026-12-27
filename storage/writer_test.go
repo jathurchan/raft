@@ -851,3 +851,21 @@ func TestLogWriter_WritesEntryInSingleWriteCall(t *testing.T) {
 	testutil.AssertLen(t, offsets, 1)
 	testutil.AssertEqual(t, int64(len(written)), finalOffset)
 }
+
+func TestLogRewriter_ReplaceLogFileSyncsParentDir(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.DirFunc = func(p string) string { return "/test" }
+	fs.files["/test/log.dat.tmp"] = []byte("tmp")
+	rewriter := newLogRewriter("/test/log.dat", fs, newJsonSerializer(), logger.NewNoOpLogger()).(*defaultLogRewriter)
+
+	err := rewriter.replaceLogFile("/test/log.dat.tmp")
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, []string{"/test"}, fs.syncedDirs)
+
+	fs.files["/test/log.dat.tmp"] = []byte("tmp2")
+	fs.SyncDirFunc = func(dir string) error {
+		return errors.New("dir sync failed")
+	}
+	err = rewriter.replaceLogFile("/test/log.dat.tmp")
+	testutil.AssertErrorIs(t, err, ErrStorageIO)
+}

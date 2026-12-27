@@ -206,9 +206,17 @@ func (r *defaultRecoveryService) recoverSnapshot(metaCommitted bool) error {
 
 	switch state {
 	case snapshotStateIncomplete:
-		return r.cleanupIncompleteSnapshot()
+		if err := r.cleanupIncompleteSnapshot(); err != nil {
+			return err
+		}
+		_ = r.fs.Remove(r.path(snapshotMarkerFilename))
+		return nil
 	case snapshotStateNeedsDataCommit:
-		return r.completeSnapshotDataCommit()
+		if err := r.completeSnapshotDataCommit(); err != nil {
+			return err
+		}
+		_ = r.fs.Remove(r.path(snapshotMarkerFilename))
+		return nil
 	default:
 		_ = r.fs.Remove(r.path(snapshotMarkerFilename))
 		return nil
@@ -231,7 +239,13 @@ func (r *defaultRecoveryService) evaluateSnapshotRecoveryState(
 	tmpMetaExists := r.safeExists(tmpMeta, "temp metadata")
 	tmpDataExists := r.safeExists(tmpData, "temp data")
 	metaExists := r.safeExists(metaFile, "metadata")
-	dataExists := r.safeExists(dataFile, "data")
+
+	// Metadata was already renamed to its final path while data rename is still pending
+	// (including the crash window before snapshot.marker was updated or when overwriting
+	// an existing snapshot).
+	if !tmpMetaExists && metaExists && tmpDataExists {
+		return snapshotStateNeedsDataCommit, nil
+	}
 
 	if !metaCommitted {
 		if tmpMetaExists || tmpDataExists {
@@ -240,7 +254,7 @@ func (r *defaultRecoveryService) evaluateSnapshotRecoveryState(
 		return snapshotStateClean, nil
 	}
 
-	if metaExists && tmpDataExists && !dataExists {
+	if metaExists && tmpDataExists {
 		return snapshotStateNeedsDataCommit, nil
 	}
 
@@ -304,6 +318,9 @@ func (r *defaultRecoveryService) completeSnapshotDataCommit() error {
 			r.logger.Warnw("Removed metadata due to failed data commit (aggressive mode)")
 		}
 		return fmt.Errorf("%w: failed to complete snapshot commit: %w", ErrStorageIO, err)
+	}
+	if err := r.fs.SyncDir(r.dir); err != nil {
+		return fmt.Errorf("%w: failed to sync directory after snapshot data commit: %w", ErrStorageIO, err)
 	}
 	r.logger.Infow("Snapshot data commit completed")
 	return nil

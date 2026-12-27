@@ -161,6 +161,8 @@ type mockFileSystem struct {
 	AtomicWriteFunc      func(string, []byte, os.FileMode) error
 	WriteMaybeAtomicFunc func(string, []byte, os.FileMode, bool) error
 	AppendFileFunc       func(string) (file, error)
+	SyncDirFunc          func(string) error
+	syncedDirs           []string
 	StatFunc             func(string) (os.FileInfo, error)
 	DirFunc              func(string) string
 }
@@ -304,6 +306,17 @@ func (mfs *mockFileSystem) defaultOpen(name string) (file, error) {
 
 func (mfs *mockFileSystem) Create(name string) (file, error) {
 	return mfs.Open(name)
+}
+
+func (mfs *mockFileSystem) SyncDir(dir string) error {
+	mfs.mu.Lock()
+	mfs.syncedDirs = append(mfs.syncedDirs, dir)
+	fn := mfs.SyncDirFunc
+	mfs.mu.Unlock()
+	if fn != nil {
+		return fn(dir)
+	}
+	return nil
 }
 
 func (mfs *mockFileSystem) Open(name string) (file, error) {

@@ -1493,7 +1493,7 @@ func TestMetricsEnabled(t *testing.T) {
 			}
 
 			deps.metadataSvc.SyncMetadataFromIndexMapFunc = func(path string, indexMap []types.IndexOffsetPair, currentFirst, currentLast types.Index, context string, useAtomicWrite bool) (types.Index, types.Index, error) {
-				if context == "AppendLogEntries" {
+				if context == "AppendLogEntries" || context == "syncLogStateFromIndexMap" {
 					return 1, 2, nil // After appending entry 2
 				}
 				if context == "TruncateLogSuffix" {
