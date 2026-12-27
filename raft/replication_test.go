@@ -3460,3 +3460,37 @@ func TestReplicationManager_IsEntryFromCurrentTerm_HoldsReadLock(t *testing.T) {
 		testutil.AssertEqual(t, types.Term(3), prevTerm)
 	})
 }
+
+func TestReplicationManager_HandleAppendEntries_PersistErrorDoesNotReplyHigherTerm(t *testing.T) {
+	rm, _, _, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	storage := newMockStorage()
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             rm.id,
+		Mu:             rm.mu,
+		IsShutdown:     rm.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        storage,
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 3
+	realSM.(*stateManager).role = types.RoleFollower
+	rm.stateMgr = realSM
+
+	reply, err := rm.HandleAppendEntries(context.Background(), &types.AppendEntriesArgs{
+		Term:     5,
+		LeaderID: "leader-2",
+	})
+	testutil.AssertError(t, err, "expected error when persisting higher term fails")
+	testutil.AssertTrue(t, reply == nil, "expected nil reply when persisting higher term fails")
+	term, _, _ := realSM.GetState()
+	testutil.AssertEqual(t, types.Term(3), term)
+}

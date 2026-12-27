@@ -206,40 +206,21 @@ func TestStateManager_Initialize_Success(t *testing.T) {
 	testutil.AssertEqual(t, expectedState.CurrentTerm, metrics.termObservations[0])
 }
 
-func TestStateManager_Initialize_LoadError_InitializesDefaults(t *testing.T) {
-	sm, storage, metrics := createTestStateManager(t)
-
-	// Set up storage to return an error on load
-	storage.hookLoadState = func(ctx context.Context) (types.PersistentState, error) {
-		return types.PersistentState{}, errors.New("storage error")
-	}
-
-	err := sm.Initialize(context.Background())
-	testutil.AssertNoError(t, err)
-
-	// Should initialize with defaults
-	testutil.AssertEqual(t, types.Term(0), sm.currentTerm)
-	testutil.AssertEqual(t, unknownNodeID, sm.votedFor)
-	testutil.AssertEqual(t, types.RoleFollower, sm.role)
-
-	// Check metrics were updated with default values
-	testutil.AssertLen(t, metrics.termObservations, 1)
-	testutil.AssertEqual(t, types.Term(0), metrics.termObservations[0])
-}
-
-func TestStateManager_Initialize_DefaultStatePersistError(t *testing.T) {
+func TestStateManager_Initialize_LoadError_FailsWithoutOverwritingState(t *testing.T) {
 	sm, storage, _ := createTestStateManager(t)
 
-	// Set up storage to return an error on both load and save
+	saveCalled := false
 	storage.hookLoadState = func(ctx context.Context) (types.PersistentState, error) {
-		return types.PersistentState{}, errors.New("load error")
+		return types.PersistentState{}, errors.New("corrupt state file")
 	}
 	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
-		return errors.New("save error")
+		saveCalled = true
+		return nil
 	}
 
 	err := sm.Initialize(context.Background())
 	testutil.AssertError(t, err)
+	testutil.AssertFalse(t, saveCalled, "Initialize must not overwrite persisted state on load error")
 }
 
 func TestStateManager_Initialize_ShuttingDown(t *testing.T) {
@@ -1395,4 +1376,88 @@ func TestStateManager_ConcurrentAccess(t *testing.T) {
 	// Verify state is still consistent
 	issues := sm.ValidateState()
 	testutil.AssertLen(t, issues, 0)
+}
+
+func TestStateManager_BecomeCandidate_PersistErrorPreservesVotedFor(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.votedFor = types.NodeID("cand-A")
+	sm.role = types.RoleFollower
+	sm.leaderID = types.NodeID("leader-1")
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	ok := sm.BecomeCandidate(context.Background(), ElectionReasonTimeout)
+	testutil.AssertFalse(t, ok)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.NodeID("cand-A"), sm.votedFor)
+	testutil.AssertEqual(t, types.RoleFollower, sm.role)
+	testutil.AssertEqual(t, types.NodeID("leader-1"), sm.leaderID)
+
+	// Re-enable persistence and ensure we cannot double-vote for cand-B in term 3.
+	storage.hookSaveState = nil
+	granted := sm.GrantVote(context.Background(), types.NodeID("cand-B"), 3)
+	testutil.AssertFalse(t, granted, "must not grant a second vote in term 3 after rollback")
+}
+
+func TestStateManager_CompareAndUpdateTerm_PersistErrorPreservesVotedFor(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.votedFor = types.NodeID("cand-A")
+	sm.role = types.RoleFollower
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	updated, term := sm.CompareAndUpdateTerm(context.Background(), 4)
+	testutil.AssertFalse(t, updated)
+	testutil.AssertEqual(t, types.Term(3), term)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.NodeID("cand-A"), sm.votedFor)
+	testutil.AssertEqual(t, uint64(0), sm.termChangeCount.Load())
+}
+
+func TestStateManager_CheckTermAndStepDown_PersistErrorDoesNotAdvanceTerm(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleLeader
+	sm.votedFor = testNodeID
+	sm.leaderID = testNodeID
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	steppedDown, prevTerm := sm.CheckTermAndStepDown(context.Background(), 5, types.NodeID("peer-2"))
+	testutil.AssertFalse(t, steppedDown)
+	testutil.AssertEqual(t, types.Term(3), prevTerm)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleLeader, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.votedFor)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
+}
+
+func TestStateManager_BecomeFollower_PersistErrorDoesNotAdvanceTerm(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleLeader
+	sm.votedFor = testNodeID
+	sm.leaderID = testNodeID
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	sm.BecomeFollower(context.Background(), 5, types.NodeID("peer-2"))
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleLeader, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.votedFor)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
 }

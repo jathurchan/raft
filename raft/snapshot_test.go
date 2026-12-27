@@ -1353,3 +1353,38 @@ func TestProcessSnapshotReply_HigherTermDoesNotHoldSharedMutex(t *testing.T) {
 
 	testutil.AssertTrue(t, steppedDown, "node should step down on a higher term")
 }
+
+func TestSnapshotManager_HandleInstallSnapshot_PersistErrorDoesNotReplyHigherTerm(t *testing.T) {
+	sm, _, _, _, _ := setupSnapshotManager(t)
+
+	storage := newMockStorage()
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             sm.id,
+		Mu:             sm.mu,
+		IsShutdown:     sm.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        storage,
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 3
+	realSM.(*stateManager).role = types.RoleFollower
+	sm.stateMgr = realSM
+
+	reply, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+		Term:              5,
+		LeaderID:          "leader-2",
+		LastIncludedIndex: 10,
+		LastIncludedTerm:  5,
+	})
+	testutil.AssertError(t, err, "expected error when persisting higher term fails")
+	testutil.AssertTrue(t, reply == nil, "expected nil reply when persisting higher term fails")
+	term, _, _ := realSM.GetState()
+	testutil.AssertEqual(t, types.Term(3), term)
+}

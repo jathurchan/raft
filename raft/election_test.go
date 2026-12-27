@@ -2354,3 +2354,36 @@ func TestElectionManagerEdgeCases(t *testing.T) {
 		)
 	})
 }
+
+func TestElectionManager_HandleRequestVote_PersistErrorDoesNotReplyHigherTerm(t *testing.T) {
+	em, _, _, _, _, _, _ := createTestElectionManager(t)
+
+	storage := newMockStorage()
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             em.id,
+		Mu:             em.mu,
+		IsShutdown:     em.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        storage,
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 3
+	realSM.(*stateManager).role = types.RoleFollower
+	em.stateMgr = realSM
+
+	reply, err := em.HandleRequestVote(context.Background(), &types.RequestVoteArgs{
+		Term:        5,
+		CandidateID: "cand-2",
+	})
+	testutil.AssertError(t, err, "expected error when persisting higher term fails")
+	testutil.AssertTrue(t, reply == nil, "expected nil reply when persisting higher term fails")
+	term, _, _ := realSM.GetState()
+	testutil.AssertEqual(t, types.Term(3), term)
+}
