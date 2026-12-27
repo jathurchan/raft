@@ -23,9 +23,10 @@ import (
 type raftNode struct {
 	id types.NodeID // Node's unique identifier
 
-	mu         *sync.RWMutex // Guards shared state
-	isShutdown *atomic.Bool  // True if node is shutting down
-	isLeader   atomic.Bool   // Cached leadership flag for fast checking
+	mu               *sync.RWMutex // Guards shared state
+	isShutdown       *atomic.Bool  // True if node is shutting down
+	isLeader         atomic.Bool   // Cached leadership flag for fast checking
+	applyLoopStarted atomic.Bool   // True once runApplyLoop goroutine has been launched
 
 	stateMgr       StateManager
 	logMgr         LogManager
@@ -125,6 +126,7 @@ func (r *raftNode) Start() error {
 		return fmt.Errorf("election manager initialization failed: %w", err)
 	}
 
+	r.applyLoopStarted.Store(true)
 	go r.runApplyLoop()
 	go r.handleLeaderChanges()
 
@@ -153,15 +155,19 @@ func (r *raftNode) Stop(ctx context.Context) error {
 	r.initiateShutdown()
 	r.stopManagers()
 
-	if err := r.waitForApplyLoop(ctx); err != nil {
-		r.logger.Warnw("Timeout waiting for apply loop to stop", "error", err)
+	applyErr := r.waitForApplyLoop(ctx)
+	if applyErr != nil {
+		r.logger.Warnw("Timeout waiting for apply loop to stop", "error", applyErr)
 		r.metrics.ObserveComponentStopTimeout("apply_loop")
-		return err
 	}
 
 	if err := r.stopNetworkManager(); err != nil {
 		r.logger.Warnw("Error stopping network manager", "error", err)
 		r.metrics.IncCounter("raft_node_stop_failures", "component", "network")
+	}
+
+	if applyErr != nil {
+		return applyErr
 	}
 
 	close(r.applyCh)
@@ -195,6 +201,10 @@ func (r *raftNode) stopManagers() {
 
 // waitForApplyLoop waits for the apply loop to finish or the context to expire.
 func (r *raftNode) waitForApplyLoop(ctx context.Context) error {
+	if !r.applyLoopStarted.Load() {
+		return nil
+	}
+
 	select {
 	case <-r.applyLoopDoneCh:
 		r.logger.Debugw("Apply loop finished")
@@ -207,6 +217,9 @@ func (r *raftNode) waitForApplyLoop(ctx context.Context) error {
 
 // stopNetworkManager stops the network manager gracefully.
 func (r *raftNode) stopNetworkManager() error {
+	if r.networkMgr == nil {
+		return nil
+	}
 	r.logger.Debugw("Stopping network manager")
 	err := r.networkMgr.Stop()
 
