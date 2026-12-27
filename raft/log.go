@@ -1057,12 +1057,28 @@ func (lm *logManager) truncateSuffixInternal(
 		)
 	}()
 
+	firstIndex := lm.GetFirstIndexUnsafe()
 	oldLastIndex := lm.GetLastIndexUnsafe()
 
 	lm.logger.Debugw("truncateSuffixInternal: checking bounds",
 		"newLastIndexPlusOne", newLastIndexPlusOne,
+		"firstIndex", firstIndex,
 		"oldLastIndex", oldLastIndex,
 		"nodeID", lm.id)
+
+	if firstIndex > 1 && newLastIndexPlusOne <= firstIndex {
+		lm.logger.Errorw("truncateSuffixInternal: refusing to truncate at or below compacted boundary",
+			"newLastIndexPlusOne", newLastIndexPlusOne,
+			"firstIndex", firstIndex,
+			"oldLastIndex", oldLastIndex,
+			"nodeID", lm.id)
+		return fmt.Errorf(
+			"cannot truncate suffix at index %d at or below compacted first index %d: %w",
+			newLastIndexPlusOne,
+			firstIndex,
+			ErrCompacted,
+		)
+	}
 
 	if newLastIndexPlusOne > oldLastIndex {
 		lm.logger.Debugw("TruncateSuffix skipped: index is beyond last log index",
@@ -1121,7 +1137,7 @@ func (lm *logManager) truncateSuffixInternal(
 		entriesRemoved = int(oldLastIndex - newLastIndex)
 	}
 
-	firstIndex := lm.updateCachedStateAndGetFirstLocked(newLastIndex, newLastTerm)
+	firstIndex = lm.updateCachedStateAndGetFirstLocked(newLastIndex, newLastTerm)
 	lm.metrics.ObserveLogState(firstIndex, newLastIndex, newLastTerm)
 
 	lm.logger.Infow("Log suffix truncated successfully",
