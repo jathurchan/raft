@@ -137,7 +137,7 @@ func TestIndexService_Build(t *testing.T) {
 				fs.files[logPath] = []byte{0x01, 0x02, 0x03}
 				r.AddEntry(types.LogEntry{Term: 1, Index: 1, Command: []byte("cmd1")}, 10)
 				r.AddEntry(types.LogEntry{Term: 1, Index: 2, Command: []byte("cmd2")}, 15)
-				r.AddError(errors.New("simulated read error"), 5)
+				r.AddError(ErrCorruptedLog, 5)
 			},
 			expectedResult: buildResult{
 				IndexMap: []types.IndexOffsetPair{
@@ -159,7 +159,7 @@ func TestIndexService_Build(t *testing.T) {
 				fs.files[logPath] = []byte{0x01, 0x02, 0x03}
 				r.AddEntry(types.LogEntry{Term: 1, Index: 1, Command: []byte("cmd1")}, 10)
 				r.AddEntry(types.LogEntry{Term: 1, Index: 2, Command: []byte("cmd2")}, 15)
-				r.AddError(errors.New("simulated read error"), 5)
+				r.AddError(ErrCorruptedLog, 5)
 				fs.truncateErr = errors.New("disk full")
 			},
 			expectedResult: buildResult{
@@ -1162,11 +1162,9 @@ func TestIndexService_ReadInRange(t *testing.T) {
 				{Index: 1, Offset: 0},
 			},
 			start: 1,
-			end:   2,
-			expected: []types.LogEntry{
-				{Term: 1, Index: 1, Command: []byte("cmd1")},
-			},
-			expectedBytesRead: 10,
+			end:               2,
+			expected:          []types.LogEntry{},
+			expectedBytesRead: 0,
 			expectError:       false,
 		},
 		{

@@ -12,6 +12,9 @@ var (
 
 	// ErrInvalidOffset is returned when an invalid file offset is encountered.
 	ErrInvalidOffset = errors.New("raft: invalid file offset")
+
+	// ErrStorageClosed is returned when an operation is attempted on a closed storage instance.
+	ErrStorageClosed = errors.New("raft: storage is closed")
 )
 
 // Log entry errors.

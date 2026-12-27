@@ -744,3 +744,19 @@ func TestFormatByteSize(t *testing.T) {
 		})
 	}
 }
+
+func TestAtomicWrite_SyncsParentDirectory(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.DirFunc = func(p string) string { return "/tmp/raft" }
+	err := atomicWrite(fs, "/tmp/raft/state.json", []byte(`{"term":1}`), ownRWOthR)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, []string{"/tmp/raft"}, fs.syncedDirs)
+
+	fs.syncedDirs = nil
+	fs.SyncDirFunc = func(dir string) error {
+		return errors.New("dir sync failed")
+	}
+	err = atomicWrite(fs, "/tmp/raft/state.json", []byte(`{"term":2}`), ownRWOthR)
+	testutil.AssertError(t, err)
+	testutil.AssertContains(t, err.Error(), "sync parent directory")
+}

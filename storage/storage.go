@@ -78,6 +78,12 @@ type FileStorage struct {
 	//   - storageStatusClosed
 	status atomic.Value // stores a storageStatus
 
+	// bgMu guards starting/canceling background truncation goroutines tracked by bgWg.
+	bgMu        sync.Mutex
+	bgWg        sync.WaitGroup
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+
 	fileSystem     fileSystem
 	serializer     serializer
 	logAppender    logAppender
@@ -185,6 +191,7 @@ func newFileStorageWithDeps(
 
 	logger := deps.Logger.WithComponent("storage")
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &FileStorage{
 		dir:         cfg.Dir,
 		options:     options,
@@ -197,6 +204,8 @@ func newFileStorageWithDeps(
 		metadataSvc: deps.MetadataService,
 		recoverySvc: deps.RecoveryService,
 		logger:      logger,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
 
 	s.logLocker = newRWOperationLocker(&s.logMu, logger, options, &s.metrics.slowOperations)
@@ -217,7 +226,7 @@ func newFileStorageWithDeps(
 				_ = s.recoverySvc.UpdateSnapshotMarkerStatus("files_written")
 			},
 			OnMetadataCommitted: func() {
-				_ = s.recoverySvc.UpdateSnapshotMarkerStatus("meta_committed")
+				_ = s.recoverySvc.UpdateSnapshotMarkerStatus(snapshotMarkerCommittedKey)
 			},
 		},
 		options.Features.EnableChunkedIO,
@@ -457,7 +466,15 @@ func (s *FileStorage) syncLogStateFromIndexMapLocked() error {
 //   - ErrStorageIO if reading the file fails due to I/O issues.
 //   - ErrCorruptedState if unmarshaling the file fails due to corruption or format issues.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
+func (s *FileStorage) isClosed() bool {
+	status, ok := s.status.Load().(storageStatus)
+	return ok && status == storageStatusClosed
+}
+
 func (s *FileStorage) LoadState(ctx context.Context) (types.PersistentState, error) {
+	if s.isClosed() {
+		return types.PersistentState{}, ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	if err := ctx.Err(); err != nil {
@@ -531,6 +548,9 @@ func (s *FileStorage) LoadState(ctx context.Context) (types.PersistentState, err
 //   - ErrStorageIO if the operation fails due to I/O issues.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) SaveState(ctx context.Context, state types.PersistentState) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	if err := ctx.Err(); err != nil {
@@ -594,6 +614,9 @@ func (s *FileStorage) SaveState(ctx context.Context, state types.PersistentState
 //   - ErrStorageIO on I/O failure.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) AppendLogEntries(ctx context.Context, entries []types.LogEntry) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	var totalBytes uint64
@@ -604,9 +627,11 @@ func (s *FileStorage) AppendLogEntries(ctx context.Context, entries []types.LogE
 		}
 	}
 
-	currentLastIndex := types.Index(s.lastLogIndex.Load())
-
 	err := s.logLocker.DoWrite(ctx, func() error {
+		if s.isClosed() {
+			return ErrStorageClosed
+		}
+		currentLastIndex := types.Index(s.lastLogIndex.Load())
 		result, err := s.logAppender.Append(ctx, entries, currentLastIndex)
 		if err != nil {
 			s.logger.Warnw("Failed to append log entries",
@@ -642,7 +667,7 @@ func (s *FileStorage) AppendLogEntries(ctx context.Context, entries []types.LogE
 
 // commitAppendChangesLocked finalizes an append operation by updating in-memory state,
 // appending to the index map (if enabled), and syncing both in-memory and persistent metadata.
-// If state synchronization fails, it rolls back both in-memory and index map changes.
+// If state synchronization fails, it rolls back in-memory state, index map changes, and log.dat.
 // Assumes s.logMu is already held by the caller.
 func (s *FileStorage) commitAppendChangesLocked(
 	newOffsets []types.IndexOffsetPair,
@@ -654,27 +679,54 @@ func (s *FileStorage) commitAppendChangesLocked(
 		"currentLastIndex", currentLastIndex,
 		"numNewOffsets", len(newOffsets),
 	)
-	s.maybeInitInMemoryLogBoundsLocked(firstNewIndex, lastNewIndex)
 
-	if s.options.Features.EnableIndexMap {
-		s.indexToOffsetMap = s.indexSvc.Append(s.indexToOffsetMap, newOffsets)
+	prevFirst := s.FirstLogIndex()
+	prevLast := s.LastLogIndex()
+	rollbackOffset := int64(-1)
+	if len(newOffsets) > 0 {
+		rollbackOffset = newOffsets[0].Offset
 	}
 
-	if err := s.syncLogStateFromIndexMapLocked(); err != nil {
+	var syncErr error
+	if s.options.Features.EnableIndexMap {
+		// Append offsets first and keep in-memory bounds at (prevFirst, prevLast)
+		// so syncLogStateFromIndexMapLocked detects the bounds change and persists metadata.json.
+		s.indexToOffsetMap = s.indexSvc.Append(s.indexToOffsetMap, newOffsets)
+		syncErr = s.syncLogStateFromIndexMapLocked()
+	} else {
+		newFirst := prevFirst
+		if newFirst == 0 {
+			newFirst = firstNewIndex
+		}
+		s.setInMemoryLogBoundsLocked(newFirst, lastNewIndex)
+		syncErr = s.saveMetadataLocked()
+	}
+
+	if syncErr != nil {
 		s.logger.Errorw("Failed to sync log state after append",
-			"error", err,
+			"error", syncErr,
 			"firstNewIndex", firstNewIndex,
 			"lastNewIndex", lastNewIndex,
 		)
 
-		wasFirstInit := firstNewIndex == s.FirstLogIndex()
-		s.rollbackInMemoryState(currentLastIndex, wasFirstInit)
+		s.setInMemoryLogBoundsLocked(prevFirst, prevLast)
 
 		if s.options.Features.EnableIndexMap {
 			s.rollbackIndexMapState(len(newOffsets))
 		}
 
-		return fmt.Errorf("log append succeeded but state sync failed: %w", err)
+		if rollbackOffset >= 0 {
+			logPath := s.fileSystem.Path(s.dir, logFilename)
+			if truncErr := s.fileSystem.Truncate(logPath, rollbackOffset); truncErr != nil {
+				s.logger.Errorw("Failed to truncate log.dat during append rollback",
+					"path", logPath,
+					"offset", rollbackOffset,
+					"error", truncErr,
+				)
+			}
+		}
+
+		return fmt.Errorf("log append succeeded but state sync failed: %w", syncErr)
 	}
 
 	s.logger.Infow("Append changes committed successfully",
@@ -695,6 +747,9 @@ func (s *FileStorage) GetLogEntries(
 	ctx context.Context,
 	start, end types.Index,
 ) ([]types.LogEntry, error) {
+	if s.isClosed() {
+		return nil, ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	if start >= end {
@@ -826,6 +881,9 @@ func (s *FileStorage) getEntriesViaScan(
 //   - ErrEntryNotFound if the entry is missing or compacted.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) GetLogEntry(ctx context.Context, index types.Index) (types.LogEntry, error) {
+	if s.isClosed() {
+		return types.LogEntry{}, ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	var entry types.LogEntry
@@ -978,6 +1036,9 @@ func (s *FileStorage) getEntryViaScan(
 //   - ErrIndexOutOfRange if the index is beyond the last log index.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) TruncateLogSuffix(ctx context.Context, index types.Index) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	err := s.logLocker.DoWrite(ctx, func() error {
@@ -1078,6 +1139,9 @@ func (s *FileStorage) TruncateLogSuffix(ctx context.Context, index types.Index) 
 //   - ErrIndexOutOfRange if the index is less than the first log index.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) TruncateLogPrefix(ctx context.Context, index types.Index) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	err := s.logLocker.DoWrite(ctx, func() error {
@@ -1154,6 +1218,9 @@ func (s *FileStorage) TruncateLogPrefix(ctx context.Context, index types.Index) 
 
 // ResetLog discards the whole log and replaces it with the given entry.
 func (s *FileStorage) ResetLog(ctx context.Context, entry types.LogEntry) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	return s.logLocker.DoWrite(ctx, func() error {
 		offsets, err := s.logRewriter.Rewrite(ctx, []types.LogEntry{entry})
 		if err != nil {
@@ -1258,6 +1325,9 @@ func (s *FileStorage) SaveSnapshot(
 	metadata types.SnapshotMetadata,
 	data []byte,
 ) error {
+	if s.isClosed() {
+		return ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	err := s.snapshotLocker.DoWrite(ctx, func() error {
@@ -1344,10 +1414,24 @@ func (s *FileStorage) maybeTruncateAfterSnapshot(
 // the Raft log prefix based on the snapshot metadata. It uses a timeout defined
 // by TruncationTimeout in the storage options, defaulting to 30 seconds if unset.
 func (s *FileStorage) asyncTruncateLogPrefixFromSnapshot(metadata types.SnapshotMetadata) {
+	s.bgMu.Lock()
+	if s.isClosed() {
+		s.bgMu.Unlock()
+		return
+	}
+	baseCtx := s.closeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	s.bgWg.Add(1)
+	s.bgMu.Unlock()
+
 	go func() {
+		defer s.bgWg.Done()
+
 		timeout := s.getTruncationTimeout()
 
-		tCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		tCtx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
 
 		s.logger.Infow("Starting async log truncation after snapshot",
@@ -1384,6 +1468,9 @@ func (s *FileStorage) getTruncationTimeout() time.Duration {
 //   - ErrCorruptedSnapshot if the snapshot is unreadable or invalid.
 //   - context.Canceled or context.DeadlineExceeded if the context is canceled or expired.
 func (s *FileStorage) LoadSnapshot(ctx context.Context) (types.SnapshotMetadata, []byte, error) {
+	if s.isClosed() {
+		return types.SnapshotMetadata{}, nil, ErrStorageClosed
+	}
 	startTime := time.Now()
 
 	var (
@@ -1447,6 +1534,13 @@ func (s *FileStorage) Close() error {
 		s.status.Store(storageStatusClosed)
 	}
 
+	s.bgMu.Lock()
+	if s.closeCancel != nil {
+		s.closeCancel()
+	}
+	s.bgMu.Unlock()
+	s.bgWg.Wait()
+
 	var closeErr error
 	if err := s.recoverySvc.RemoveRecoveryMarker(); err != nil {
 		underlyingErr := errors.Unwrap(err)
@@ -1476,16 +1570,6 @@ func (s *FileStorage) Close() error {
 // It assumes s.logMu is already held and that range was validated using ValidateMetadataRange.
 func (s *FileStorage) setInMemoryLogBoundsLocked(first, last types.Index) {
 	s.firstLogIndex.Store(uint64(first))
-	s.lastLogIndex.Store(uint64(last))
-}
-
-// maybeInitInMemoryLogBoundsLocked sets the in-memory log bounds if the first index is unset (zero).
-// It assumes s.logMu is already held and that range was validated using ValidateMetadataRange.
-func (s *FileStorage) maybeInitInMemoryLogBoundsLocked(first, last types.Index) {
-	currentFirst := s.FirstLogIndex()
-	if currentFirst == 0 {
-		s.firstLogIndex.Store(uint64(first))
-	}
 	s.lastLogIndex.Store(uint64(last))
 }
 

@@ -66,9 +66,19 @@ func (r *defaultLogEntryReader) ReadNext(file file) (types.LogEntry, int64, erro
 	n, err := file.ReadFull(lenBuf)
 	bytesRead += int64(n)
 	if err != nil {
+		if n == 0 && errors.Is(err, io.EOF) {
+			r.logger.Debugw("Clean EOF while reading prefix", "bytesRead", bytesRead)
+			return types.LogEntry{}, 0, io.EOF
+		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			r.logger.Debugw("EOF or partial read while reading prefix", "bytesRead", bytesRead)
-			return types.LogEntry{}, bytesRead, io.EOF
+			r.logger.Warnw("Torn length prefix detected", "bytesRead", bytesRead, "expected", r.prefixSize)
+			return types.LogEntry{}, bytesRead, fmt.Errorf(
+				"%w: truncated length prefix (%d/%d bytes): %w",
+				ErrCorruptedLog,
+				n,
+				r.prefixSize,
+				io.ErrUnexpectedEOF,
+			)
 		}
 		r.logger.Errorw("Error reading entry length prefix", "error", err, "bytesRead", bytesRead)
 		return types.LogEntry{}, bytesRead, err
@@ -87,6 +97,16 @@ func (r *defaultLogEntryReader) ReadNext(file file) (types.LogEntry, int64, erro
 	m, err := file.ReadFull(data)
 	bytesRead += int64(m)
 	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			r.logger.Warnw("Torn log entry body detected", "bytesRead", m, "expected", length)
+			return types.LogEntry{}, bytesRead, fmt.Errorf(
+				"%w: truncated entry body (%d/%d bytes): %w",
+				ErrCorruptedLog,
+				m,
+				length,
+				err,
+			)
+		}
 		r.logger.Errorw("Error reading log entry body", "error", err, "bytesRead", bytesRead)
 		return types.LogEntry{}, bytesRead, err
 	}

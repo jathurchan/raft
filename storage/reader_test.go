@@ -85,7 +85,7 @@ func TestReadNext(t *testing.T) {
 			serializer:    &mockSerializer{},
 			wantEntry:     types.LogEntry{},
 			wantBytesRead: 2,
-			wantError:     io.EOF,
+			wantError:     ErrCorruptedLog,
 		},
 		{
 			name:    "Error Reading Prefix",
@@ -133,7 +133,7 @@ func TestReadNext(t *testing.T) {
 			serializer:    &mockSerializer{},
 			wantEntry:     types.LogEntry{},
 			wantBytesRead: int64(testPrefixSize + 5),
-			wantError:     io.ErrUnexpectedEOF,
+			wantError:     ErrCorruptedLog,
 		},
 		{
 			name:    "Error Reading Body",

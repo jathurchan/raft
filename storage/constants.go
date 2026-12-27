@@ -69,6 +69,13 @@ const (
 	// to indicate that the snapshot metadata has been successfully committed.
 	snapshotMarkerCommittedKey = "meta_committed=true"
 
+	// snapshotDataMagic identifies snapshot data files framed with an embedded
+	// (LastIncludedIndex, LastIncludedTerm, CRC32) integrity header.
+	snapshotDataMagic = "RSNP"
+
+	// snapshotDataHeaderSize is 4B magic + 8B index + 8B term + 4B CRC32-IEEE.
+	snapshotDataHeaderSize = 24
+
 	// defaultSlowOpThreshold is the threshold duration to log warnings for slow operations (100ms).
 	defaultSlowOpThreshold = 100 * time.Millisecond
 

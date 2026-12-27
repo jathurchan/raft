@@ -110,21 +110,39 @@ func (w *defaultLogWriter) writeEntryToFile(
 		return pos, fmt.Errorf("serialize entry %d: %w", entry.Index, err)
 	}
 
-	binary.BigEndian.PutUint32(lenBuf, uint32(len(data)))
-
-	for _, chunk := range [][]byte{lenBuf, data} {
-		n, err := f.Write(chunk)
-		if err != nil {
-			w.logger.Errorw("Failed to write chunk to log file",
-				"index", entry.Index,
-				"chunkSize", len(chunk),
-				"offset", pos,
-				"error", err,
-			)
-			return pos, fmt.Errorf("write chunk for entry %d: %w", entry.Index, err)
-		}
-		pos += int64(n)
+	if len(data) == 0 || len(data) > maxEntrySizeBytes {
+		return pos, fmt.Errorf(
+			"entry %d serialized size %d exceeds allowed range (1..%d)",
+			entry.Index,
+			len(data),
+			maxEntrySizeBytes,
+		)
 	}
+
+	frame := make([]byte, lengthPrefixSize+len(data))
+	binary.BigEndian.PutUint32(frame[:lengthPrefixSize], uint32(len(data)))
+	copy(frame[lengthPrefixSize:], data)
+
+	n, err := f.Write(frame)
+	if err != nil {
+		w.logger.Errorw("Failed to write frame to log file",
+			"index", entry.Index,
+			"frameSize", len(frame),
+			"offset", pos,
+			"error", err,
+		)
+		return pos, fmt.Errorf("write frame for entry %d: %w", entry.Index, err)
+	}
+	if n != len(frame) {
+		return pos, fmt.Errorf(
+			"short write for entry %d: wrote %d/%d bytes: %w",
+			entry.Index,
+			n,
+			len(frame),
+			io.ErrShortWrite,
+		)
+	}
+	pos += int64(n)
 
 	w.logger.Debugw("Wrote entry",
 		"index", entry.Index,
@@ -428,6 +446,9 @@ func (r *defaultLogRewriter) replaceLogFile(tmpPath string) error {
 	if err := r.fs.Rename(tmpPath, r.logPath); err != nil {
 		_ = r.fs.Remove(tmpPath)
 		return fmt.Errorf("%w: failed to rename temp file to %s: %w", ErrStorageIO, r.logPath, err)
+	}
+	if err := r.fs.SyncDir(r.fs.Dir(r.logPath)); err != nil {
+		return fmt.Errorf("%w: failed to sync parent directory after replacing %s: %w", ErrStorageIO, r.logPath, err)
 	}
 	return nil
 }
