@@ -2830,7 +2830,8 @@ func TestReplicationManager_handleLogInconsistency(t *testing.T) {
 
 		rm.handleLogInconsistency(peerState, peerID, reply)
 
-		testutil.AssertEqual(t, types.Index(7), peerState.NextIndex, "Should update NextIndex")
+		// NextIndex must never drop below MatchIndex+1 (even if ConflictIndex is lower).
+		testutil.AssertEqual(t, types.Index(9), peerState.NextIndex, "Should floor NextIndex at MatchIndex+1")
 		testutil.AssertEqual(
 			t,
 			types.Index(8),
@@ -3550,11 +3551,13 @@ func TestReplicationManager_VerifyLeadershipAndGetCommitIndex_DoesNotExtendLease
 	rm.mu.Unlock()
 
 	networkMgr.sendAppendEntriesFunc = func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+		rm.mu.Lock()
 		stateMgr.mu.Lock()
 		stateMgr.currentTerm = 4
 		stateMgr.currentRole = types.RoleFollower
 		stateMgr.leaderID = "node2"
 		stateMgr.mu.Unlock()
+		rm.mu.Unlock()
 		return &types.AppendEntriesReply{Term: 3, Success: true}, nil
 	}
 
@@ -3722,7 +3725,7 @@ func TestReplicationManager_ProposeCanceledAndShutdownDraining(t *testing.T) {
 		defer rm.Stop()
 
 		var appended atomic.Int32
-		logMgr.appendEntriesFunc = func(ctx context.Context, entries []types.LogEntry) error {
+		logMgr.appendEntriesUnsafeFunc = func(ctx context.Context, entries []types.LogEntry) error {
 			appended.Add(1)
 			return nil
 		}
@@ -3741,7 +3744,7 @@ func TestReplicationManager_ProposeCanceledAndShutdownDraining(t *testing.T) {
 		defer rm.Stop()
 
 		var appended atomic.Int32
-		logMgr.appendEntriesFunc = func(ctx context.Context, entries []types.LogEntry) error {
+		logMgr.appendEntriesUnsafeFunc = func(ctx context.Context, entries []types.LogEntry) error {
 			appended.Add(1)
 			return nil
 		}

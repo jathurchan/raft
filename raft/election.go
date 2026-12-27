@@ -547,7 +547,7 @@ func (em *electionManager) runPreVote(ctx context.Context, currentTerm types.Ter
 				continue
 			}
 			if result.reply.Term > currentTerm {
-				if _, _, err := em.stateMgr.CheckTermAndStepDown(rpcCtx, result.reply.Term, result.peer); err != nil {
+				if _, _, err := em.stateMgr.CheckTermAndStepDown(rpcCtx, result.reply.Term, unknownNodeID); err != nil {
 					em.logger.Warnw("Failed to persist step-down on higher pre-vote reply term",
 						"from", result.peer,
 						"replyTerm", result.reply.Term,
@@ -634,7 +634,7 @@ func (em *electionManager) processVoteReply(
 
 		ctx, cancel := context.WithTimeout(context.Background(), stateTransitionTimeout)
 		defer cancel()
-		if _, _, err := em.stateMgr.CheckTermAndStepDown(ctx, reply.Term, fromPeerID); err != nil {
+		if _, _, err := em.stateMgr.CheckTermAndStepDown(ctx, reply.Term, unknownNodeID); err != nil {
 			em.logger.Warnw("Failed to persist step-down on higher vote reply term",
 				"from", fromPeerID,
 				"replyTerm", reply.Term,
