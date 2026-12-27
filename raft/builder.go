@@ -120,6 +120,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 		applyLoopDoneCh:     make(chan struct{}),
 		applyEntryTimeout:   applyTimeout,
 		fetchEntriesTimeout: fetchTimeout,
+		maxApplyBatchSize:   maxApplyBatchSize,
 	}
 
 	stateManagerDeps := StateManagerDeps{
