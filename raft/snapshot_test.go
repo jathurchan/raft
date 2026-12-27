@@ -1603,3 +1603,188 @@ func TestSnapshotManager_HandleInstallSnapshot_InstallBoundaryErrorNotSwallowedA
 	testutil.AssertEqual(t, types.Index(10), stateMgr.GetCommitIndex())
 	testutil.AssertEqual(t, types.Index(10), sm.GetSnapshotMetadata().LastIncludedIndex)
 }
+
+func TestSnapshotManager_IncomingChunkLifecycleAndStaleProtection(t *testing.T) {
+	t.Run("MismatchedOrStaleChunkDoesNotWipeActiveTransfer", func(t *testing.T) {
+		sm, mockStore, _, applier, _ := setupSnapshotManager(t)
+
+		// Start a healthy multi-chunk transfer for index 20 in term 4.
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 4, LeaderID: "leader1", LastIncludedIndex: 20, LastIncludedTerm: 4,
+			Data: []byte("abcd"), Offset: 0, MoreChunks: true,
+		})
+		testutil.AssertNoError(t, err)
+
+		// Stale/out-of-order chunk for an older snapshot (index 10, offset 0) must fail
+		// without wiping the active transfer for index 20.
+		_, err = sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 4, LeaderID: "leader1", LastIncludedIndex: 10, LastIncludedTerm: 3,
+			Data: []byte("old"), Offset: 0, MoreChunks: true,
+		})
+		testutil.AssertErrorIs(t, err, ErrSnapshotChunkOutOfOrder)
+
+		// Out-of-order offset chunk for index 20 must also fail without wiping it.
+		_, err = sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 4, LeaderID: "leader1", LastIncludedIndex: 20, LastIncludedTerm: 4,
+			Data: []byte("bad"), Offset: 99, MoreChunks: false,
+		})
+		testutil.AssertErrorIs(t, err, ErrSnapshotChunkOutOfOrder)
+
+		// Healthy continuation succeeds and installs full snapshot.
+		_, err = sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 4, LeaderID: "leader1", LastIncludedIndex: 20, LastIncludedTerm: 4,
+			Data: []byte("efgh"), Offset: 4, MoreChunks: false,
+		})
+		testutil.AssertNoError(t, err)
+		testutil.AssertTrue(t, mockStore.snapshotSaved)
+		testutil.AssertEqual(t, "abcdefgh", string(applier.snapshotData))
+	})
+
+	t.Run("ClearedOnStop", func(t *testing.T) {
+		sm, _, _, _, _ := setupSnapshotManager(t)
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 4, LeaderID: "leader1", LastIncludedIndex: 20, LastIncludedTerm: 4,
+			Data: []byte("partial"), Offset: 0, MoreChunks: true,
+		})
+		testutil.AssertNoError(t, err)
+
+		sm.Stop()
+
+		sm.incomingMu.Lock()
+		in := sm.incoming
+		sm.incomingMu.Unlock()
+		testutil.AssertTrue(t, in == nil, "sm.incoming must be cleared on Stop")
+	})
+
+	t.Run("PrunedOnStepDown", func(t *testing.T) {
+		sm, _, stateMgr, _, _ := setupSnapshotManager(t)
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleFollower
+
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 2, LeaderID: "leader1", LastIncludedIndex: 20, LastIncludedTerm: 2,
+			Data: []byte("partial"), Offset: 0, MoreChunks: true,
+		})
+		testutil.AssertNoError(t, err)
+
+		// Higher-term snapshot RPC triggers step-down and stale check prunes older incoming buffer.
+		sm.lastSnapshotIndex = 25
+		sm.lastSnapshotTerm = 3
+		_, err = sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term: 3, LeaderID: "leader2", LastIncludedIndex: 15, LastIncludedTerm: 2,
+			Data: []byte("stale"), Offset: 0, MoreChunks: false,
+		})
+		testutil.AssertNoError(t, err)
+
+		sm.incomingMu.Lock()
+		in := sm.incoming
+		sm.incomingMu.Unlock()
+		testutil.AssertTrue(t, in == nil, "stale sm.incoming must be pruned on step-down / stale receipt")
+	})
+}
+
+func TestSnapshotManager_SendSnapshot_DoesNotClearNewerTermInProgressFlag(t *testing.T) {
+	sm, mockStore, stateMgr, _, _ := setupSnapshotManager(t)
+	rm, _, rmStateMgr, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	rmStateMgr.mu.Lock()
+	rmStateMgr.currentTerm = 5
+	rmStateMgr.currentRole = types.RoleLeader
+	rmStateMgr.leaderID = "node1"
+	rmStateMgr.mu.Unlock()
+	rm.InitializeLeaderState()
+
+	stateMgr.currentTerm = 5
+	stateMgr.currentRole = types.RoleLeader
+	sm.SetReplicationStateUpdater(rm)
+
+	mockStore.hookLoadSnapshot = func(ctx context.Context) (types.SnapshotMetadata, []byte, error) {
+		return types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 5}, []byte("snap"), nil
+	}
+
+	enteredRPC := make(chan struct{})
+	releaseRPC := make(chan struct{})
+	mockNetwork := &mockNetworkManager{}
+	mockNetwork.sendInstallSnapshotFunc = func(ctx context.Context, target types.NodeID, args *types.InstallSnapshotArgs) (*types.InstallSnapshotReply, error) {
+		close(enteredRPC)
+		<-releaseRPC
+		return &types.InstallSnapshotReply{Term: 5}, nil
+	}
+	sm.networkMgr = mockNetwork
+
+	done5 := make(chan struct{})
+	go func() {
+		defer close(done5)
+		sm.SendSnapshot(context.Background(), "node2", 5)
+	}()
+	<-enteredRPC
+
+	// Leadership advances to term 7 and starts a new snapshot send to node2.
+	rmStateMgr.mu.Lock()
+	rmStateMgr.currentTerm = 7
+	rmStateMgr.currentRole = types.RoleLeader
+	rmStateMgr.leaderID = "node1"
+	rmStateMgr.mu.Unlock()
+	rm.mu.Lock()
+	rm.peerStates["node2"].SnapshotInProgress = true
+	rm.mu.Unlock()
+	if scoped, ok := sm.peerStateUpdater.(interface {
+		SetPeerSnapshotInProgressForTerm(types.NodeID, types.Term, bool) bool
+	}); ok {
+		testutil.AssertTrue(t, scoped.SetPeerSnapshotInProgressForTerm("node2", 7, true))
+	}
+
+	// Unblock stale term-5 SendSnapshot so its defer executes.
+	close(releaseRPC)
+	<-done5
+
+	rm.mu.RLock()
+	stillInProgress := rm.peerStates["node2"].SnapshotInProgress
+	rm.mu.RUnlock()
+	testutil.AssertTrue(t, stillInProgress, "stale term-5 SendSnapshot must not clear term-7 SnapshotInProgress flag")
+}
+
+func TestSnapshotManager_StopConcurrentWithOps(t *testing.T) {
+	sm, _, stateMgr, _, _ := setupSnapshotManager(t)
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+				Term: 2, LeaderID: "leader1", LastIncludedIndex: types.Index(10 + idx), LastIncludedTerm: 2,
+				Data: []byte("d"), Offset: 0, MoreChunks: false,
+			})
+		}(i)
+	}
+	go sm.Stop()
+	wg.Wait()
+	sm.Stop()
+}
+
+func TestSnapshotManager_CaptureZeroIndexNonEmptyDataSkipped(t *testing.T) {
+	sm, mockStore, stateMgr, applier, _ := setupSnapshotManager(t)
+	logMgr := sm.logMgr.(*mockLogManager)
+	stateMgr.lastApplied = 10
+	sm.cfg.Options.SnapshotThreshold = 5
+	sm.cfg.Options.LogCompactionMinEntries = 1
+	sm.lastSnapshotIndex = 0
+
+	var truncateCalled atomic.Bool
+	logMgr.truncatePrefixFunc = func(ctx context.Context, newFirstIndex types.Index) error {
+		truncateCalled.Store(true)
+		return nil
+	}
+	applier.snapshotFunc = func(ctx context.Context) (types.Index, []byte, error) {
+		return 0, []byte("{}"), nil
+	}
+
+	sm.createSnapshot(context.Background())
+
+	testutil.AssertFalse(t, mockStore.snapshotSaved, "zero-index non-empty snapshot must not be persisted")
+	testutil.AssertFalse(t, truncateCalled.Load(), "zero-index snapshot must not trigger log truncation")
+}

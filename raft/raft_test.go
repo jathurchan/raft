@@ -1422,3 +1422,72 @@ func TestRaftNode_ApplyEntries_SkipsEntriesAlreadyCoveredByLastApplied(t *testin
 
 	testutil.AssertEqual(t, []types.Index{16}, applied, "must skip entries <= lastApplied")
 }
+
+func TestRaftNode_AppendEntries_DoesNotDoubleCountRejectionMetric(t *testing.T) {
+	t.Run("SuccessfulReplicationDoesNotIncrementRejected", func(t *testing.T) {
+		r, _, _, _, _, replicationMgr, _, _ := createTestRaftNode(t)
+		metrics := r.metrics.(*mockMetrics)
+
+		replicationMgr.handleAppendEntriesResult = &types.AppendEntriesReply{Term: 1, Success: true}
+
+		_, err := r.AppendEntries(context.Background(), &types.AppendEntriesArgs{
+			Term:     1,
+			LeaderID: "leader1",
+			Entries:  []types.LogEntry{{Index: 1, Term: 1, Command: []byte("cmd")}},
+		})
+		testutil.AssertNoError(t, err)
+
+		metrics.mu.Lock()
+		rejected := len(metrics.appendEntriesRejectedCalls)
+		received := metrics.appendEntriesReceivedCount
+		metrics.mu.Unlock()
+		testutil.AssertEqual(t, 0, rejected, "successful AppendEntries must not record rejection metric")
+		testutil.AssertEqual(t, 1, received, "non-heartbeat AppendEntries should increment received counter")
+	})
+
+	t.Run("RejectedReplicationCountsOnce", func(t *testing.T) {
+		r, _, _, _, _, replicationMgr, _, _ := createTestRaftNode(t)
+		metrics := r.metrics.(*mockMetrics)
+
+		replicationMgr.handleAppendEntriesResult = &types.AppendEntriesReply{Term: 1, Success: false}
+
+		_, err := r.AppendEntries(context.Background(), &types.AppendEntriesArgs{
+			Term:     1,
+			LeaderID: "leader1",
+			Entries:  []types.LogEntry{{Index: 1, Term: 1, Command: []byte("cmd")}},
+		})
+		testutil.AssertNoError(t, err)
+
+		metrics.mu.Lock()
+		rejected := len(metrics.appendEntriesRejectedCalls)
+		metrics.mu.Unlock()
+		testutil.AssertEqual(t, 1, rejected, "rejected AppendEntries must record rejection metric exactly once")
+	})
+}
+
+func TestRaftNode_DetermineApplyRange_UsesConfiguredBatchSize(t *testing.T) {
+	cfg := Config{
+		ID:           "node1",
+		Peers:        map[types.NodeID]PeerConfig{"node1": {ID: "node1"}},
+		TuningParams: TuningParams{MaxApplyBatchSize: 25},
+	}
+
+	built, err := NewRaftBuilder().
+		WithConfig(cfg).
+		WithApplier(&mockApplier{}).
+		WithStorage(newMockStorage()).
+		WithLogger(logger.NewNoOpLogger()).
+		Build()
+	testutil.RequireNoError(t, err)
+	node := built.(*raftNode)
+
+	start, end := node.determineApplyRange(10, 100)
+	testutil.AssertEqual(t, types.Index(11), start)
+	testutil.AssertEqual(t, types.Index(36), end, "determineApplyRange must respect TuningParams.MaxApplyBatchSize")
+
+	// Zero value falls back to DefaultMaxApplyBatchSize.
+	r, _, _, _, _, _, _, _ := createTestRaftNode(t)
+	start, end = r.determineApplyRange(10, 100)
+	testutil.AssertEqual(t, types.Index(11), start)
+	testutil.AssertEqual(t, types.Index(11+DefaultMaxApplyBatchSize), end)
+}

@@ -830,6 +830,9 @@ type mockMetrics struct {
 	grpcClientRPCSuccessTotal  map[string]int
 	grpcClientRPCFailuresTotal map[string]int
 	grpcClientRPCLatencyHist   map[string][]float64
+
+	appendEntriesReceivedCount int
+	appendEntriesRejectedCalls []string
 }
 
 type RoleChangeData struct {
@@ -868,6 +871,8 @@ func (mm *mockMetrics) IncCounter(name string, labels ...string) {
 		mm.grpcClientRPCSuccessTotal[key]++
 	case "grpc_client_rpc_failures_total":
 		mm.grpcClientRPCFailuresTotal[key]++
+	case "raft_append_entries_received_total":
+		mm.appendEntriesReceivedCount++
 	}
 }
 func (mm *mockMetrics) AddCounter(name string, value float64, labels ...string) {}
@@ -979,7 +984,11 @@ func (mm *mockMetrics) ObserveHeartbeat(peerID types.NodeID, success bool, laten
 func (mm *mockMetrics) ObserveHeartbeatSent()                                                     {}
 func (mm *mockMetrics) ObserveAppendEntriesHeartbeat()                                            {}
 func (mm *mockMetrics) ObserveAppendEntriesReplication()                                          {}
-func (mm *mockMetrics) ObserveAppendEntriesRejected(reason string)                                {}
+func (mm *mockMetrics) ObserveAppendEntriesRejected(reason string) {
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+	mm.appendEntriesRejectedCalls = append(mm.appendEntriesRejectedCalls, reason)
+}
 func (mm *mockMetrics) ObserveEntriesReceived(count int)                                          {}
 func (mm *mockMetrics) ObserveCommandBytesReceived(bytes int)                                     {}
 func (mm *mockMetrics) ObserveTick(role types.NodeRole)                                           {}
