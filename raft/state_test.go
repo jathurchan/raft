@@ -1467,3 +1467,17 @@ func TestStateManager_BecomeFollower_PersistErrorDoesNotAdvanceTerm(t *testing.T
 	testutil.AssertEqual(t, testNodeID, sm.votedFor)
 	testutil.AssertEqual(t, testNodeID, sm.leaderID)
 }
+
+func TestStateManager_BecomeFollower_IgnoresStaleTerm(t *testing.T) {
+	sm, _, _ := createTestStateManager(t)
+
+	sm.currentTerm = 6
+	sm.role = types.RoleLeader
+	sm.leaderID = testNodeID
+
+	err := sm.BecomeFollower(context.Background(), 5, types.NodeID("old-leader"))
+	testutil.AssertNoError(t, err)
+	testutil.AssertEqual(t, types.Term(6), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleLeader, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
+}
