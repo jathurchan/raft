@@ -3342,3 +3342,121 @@ func TestReplicationManager_CompactedAndCommittedLogProtection(t *testing.T) {
 		testutil.AssertEqual(t, types.Index(11), logMgr.GetLastIndexUnsafe(), "expected entry 11 to be appended without truncating 6..10")
 	})
 }
+
+func TestReplicationManager_IsEntryFromCurrentTerm_HoldsReadLock(t *testing.T) {
+	t.Run("MaybeAdvanceCommitIndex_Figure8Scenario", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		logMgr.AddEntry(1, 1, []byte("cmd1"))
+		logMgr.AddEntry(2, 3, []byte("cmd2"))
+		logMgr.AddEntry(3, 3, []byte("cmd3"))
+		logMgr.SetState(1, 3, 3)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 5
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = rm.id
+		stateMgr.commitIndex = 0
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		for id, ps := range rm.peerStates {
+			if id != rm.id {
+				ps.MatchIndex = 3
+				ps.NextIndex = 4
+				break
+			}
+		}
+		rm.mu.Unlock()
+
+		var getTermCalled bool
+		var lockHeldDuringGetTerm bool
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			getTermCalled = true
+			if rm.mu.TryLock() {
+				rm.mu.Unlock()
+			} else {
+				lockHeldDuringGetTerm = true
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		rm.MaybeAdvanceCommitIndex()
+
+		testutil.AssertTrue(t, getTermCalled, "expected GetTermUnsafe to be called")
+		testutil.AssertTrue(t, lockHeldDuringGetTerm, "expected rm.mu read lock to be held during GetTermUnsafe")
+		testutil.AssertEqual(t, types.Index(0), stateMgr.GetCommitIndex(), "expected entry 3 from term 3 not to be committed in term 5")
+	})
+
+	t.Run("HasCommittedInTerm_HoldsReadLock", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		logMgr.AddEntry(1, 1, []byte("cmd1"))
+		logMgr.AddEntry(2, 3, []byte("cmd2"))
+		logMgr.AddEntry(3, 3, []byte("cmd3"))
+		logMgr.SetState(1, 3, 3)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 5
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = rm.id
+		stateMgr.commitIndex = 3
+		stateMgr.mu.Unlock()
+
+		var getTermCalled bool
+		var lockHeldDuringGetTerm bool
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			getTermCalled = true
+			if rm.mu.TryLock() {
+				rm.mu.Unlock()
+			} else {
+				lockHeldDuringGetTerm = true
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		committed := rm.hasCommittedInTerm(5)
+
+		testutil.AssertTrue(t, getTermCalled, "expected GetTermUnsafe to be called")
+		testutil.AssertTrue(t, lockHeldDuringGetTerm, "expected rm.mu read lock to be held during GetTermUnsafe")
+		testutil.AssertFalse(t, committed, "expected entry 3 from term 3 not to count as committed in term 5")
+	})
+
+	t.Run("GetPrevLogInfo_HoldsReadLock", func(t *testing.T) {
+		rm, logMgr, _, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		logMgr.AddEntry(1, 1, []byte("cmd1"))
+		logMgr.AddEntry(2, 3, []byte("cmd2"))
+		logMgr.AddEntry(3, 3, []byte("cmd3"))
+		logMgr.SetState(1, 3, 3)
+
+		var getTermCalled bool
+		var lockHeldDuringGetTerm bool
+		logMgr.getTermUnsafeFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+			getTermCalled = true
+			if rm.mu.TryLock() {
+				rm.mu.Unlock()
+			} else {
+				lockHeldDuringGetTerm = true
+			}
+			logMgr.mu.Lock()
+			defer logMgr.mu.Unlock()
+			return logMgr.getTermUnsafeLocked(index)
+		}
+
+		prevIndex, prevTerm, ok := rm.getPrevLogInfo(context.Background(), "peer1", 4, 5)
+
+		testutil.AssertTrue(t, getTermCalled, "expected GetTermUnsafe to be called")
+		testutil.AssertTrue(t, lockHeldDuringGetTerm, "expected rm.mu read lock to be held during GetTermUnsafe")
+		testutil.AssertTrue(t, ok, "expected getPrevLogInfo to succeed")
+		testutil.AssertEqual(t, types.Index(3), prevIndex)
+		testutil.AssertEqual(t, types.Term(3), prevTerm)
+	})
+}
