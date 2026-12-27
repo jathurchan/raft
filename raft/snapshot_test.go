@@ -1568,11 +1568,19 @@ func TestSnapshotManager_HandleInstallSnapshot_InstallBoundaryErrorNotSwallowedA
 	logMgr.SetState(1, 5, 1)
 
 	failTruncate := true
-	logMgr.truncatePrefixFunc = func(ctx context.Context, newFirstIndex types.Index) error {
+	logMgr.installSnapshotBoundaryFunc = func(ctx context.Context, meta types.SnapshotMetadata) error {
 		if failTruncate {
 			return errors.New("boundary truncate failed")
 		}
-		return logMgr.truncatePrefixInternal(newFirstIndex)
+		logMgr.mu.Lock()
+		logMgr.entries = map[types.Index]types.LogEntry{
+			meta.LastIncludedIndex: {Index: meta.LastIncludedIndex, Term: meta.LastIncludedTerm},
+		}
+		logMgr.firstIndex = meta.LastIncludedIndex
+		logMgr.lastIndex = meta.LastIncludedIndex
+		logMgr.lastTerm = meta.LastIncludedTerm
+		logMgr.mu.Unlock()
+		return nil
 	}
 
 	args := &types.InstallSnapshotArgs{

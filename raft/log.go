@@ -655,6 +655,16 @@ func (lm *logManager) getEntriesInternal(
 		return nil, nil
 	}
 
+	if firstIndex := lm.getFirstIndexForBounds(useUnlockedCache); firstIndex > 0 && startIndex < firstIndex {
+		return nil, fmt.Errorf(
+			"entries [%d, %d) were compacted (first available: %d): %w",
+			startIndex,
+			effectiveEnd,
+			firstIndex,
+			ErrCompacted,
+		)
+	}
+
 	lm.logger.Debugw("getEntriesInternal: fetching from storage",
 		"startIndex", startIndex,
 		"effectiveEndIndex", effectiveEnd,
@@ -990,6 +1000,10 @@ func (lm *logManager) truncatePrefixInternal(ctx context.Context, newFirstIndex 
 	}
 
 	resultingFirstIndex := lm.storage.FirstLogIndex()
+	resultingLastIndex := lm.storage.LastLogIndex()
+	if resultingFirstIndex == 0 || resultingLastIndex == 0 || resultingLastIndex < resultingFirstIndex {
+		lm.updateCachedStateLocked(0, 0)
+	}
 	entriesRemoved = int(resultingFirstIndex - oldFirstIndex)
 
 	if entriesRemoved < 0 {
@@ -1139,6 +1153,7 @@ func (lm *logManager) truncateSuffixInternal(
 	if newLastIndex > 0 {
 		newLastTerm, err = lm.fetchEntryTerm(ctx, newLastIndex)
 		if err != nil {
+			lm.updateCachedStateLocked(newLastIndex, 0)
 			return fmt.Errorf(
 				"failed to fetch term for new last index %d after suffix truncation: %w",
 				newLastIndex,

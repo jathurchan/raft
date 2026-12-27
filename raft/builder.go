@@ -101,9 +101,11 @@ func (b *RaftBuilder) Build() (Raft, error) {
 		maxApplyBatchSize = DefaultMaxApplyBatchSize
 	}
 
+	applyMu := &sync.Mutex{}
 	node := &raftNode{
 		id:                  b.config.ID,
 		mu:                  mu,
+		applyMu:             applyMu,
 		isShutdown:          isShutdown,
 		logger:              log,
 		clock:               b.clock,
@@ -150,6 +152,7 @@ func (b *RaftBuilder) Build() (Raft, error) {
 
 	snapshotDeps := SnapshotManagerDeps{
 		Mu:                mu,
+		ApplyMu:           applyMu,
 		ID:                b.config.ID,
 		Config:            b.config,
 		Storage:           b.storage,

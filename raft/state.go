@@ -531,6 +531,14 @@ func (sm *stateManager) BecomeFollower(
 	defer sm.mu.Unlock()
 
 	currentTerm, currentRole, currentLeader := sm.GetStateUnsafe()
+	if term < currentTerm {
+		sm.logger.Debugw("Ignoring stale BecomeFollower call",
+			"currentTerm", currentTerm,
+			"requestedTerm", term,
+			"requestedLeader", leaderID,
+			"nodeID", sm.id)
+		return nil
+	}
 
 	sm.logger.Infow("Becoming follower",
 		"currentTerm", currentTerm,

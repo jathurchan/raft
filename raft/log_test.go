@@ -1658,7 +1658,7 @@ func TestRaftLog_LogManager_MetricsRecording(t *testing.T) {
 	}
 	defer func() { storage.hookGetLogEntries = nil }()
 
-	_, _ = lm.GetEntries(ctx, 1, 3)
+	_, _ = lm.GetEntries(ctx, 2, 3)
 
 	if metrics.logConsistencyErr <= initialConsistencyErr {
 		t.Errorf("Expected consistency error count to increase")
