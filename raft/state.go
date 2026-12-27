@@ -664,41 +664,25 @@ func (sm *stateManager) GrantVote(
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	currentTerm := sm.currentTerm
+	previousTerm := sm.currentTerm
+	previousRole := sm.role
+	previousLeader := sm.leaderID
 
 	// Reject votes for lower terms
-	if term < currentTerm {
+	if term < previousTerm {
 		sm.logger.Debugw("Vote rejected: candidate term lower than current term",
-			"currentTerm", currentTerm,
+			"currentTerm", previousTerm,
 			"candidateTerm", term,
 			"candidateID", candidateID,
 			"nodeID", sm.id)
 		return false
 	}
 
-	// Store previous state for rollback
-	previousVotedFor := sm.votedFor
-	previousTerm := sm.currentTerm
-
-	// Update to higher term if necessary and reset vote
-	if term > currentTerm {
-		sm.logger.Debugw("Updating to higher term, resetting vote",
-			"currentTerm", currentTerm,
-			"newTerm", term,
-			"previousVote", sm.votedFor,
-			"nodeID", sm.id)
-
-		sm.currentTerm = term
-		sm.votedFor = unknownNodeID // Reset vote for new term
-		sm.termChangeCount.Add(1)
-		sm.metrics.ObserveTerm(term)
-	}
-
-	// Now check if we can vote in the current (possibly updated) term
-	canVote := sm.votedFor == unknownNodeID || sm.votedFor == candidateID
+	// Check if we can vote in the target term before mutating memory.
+	canVote := term > previousTerm || sm.votedFor == unknownNodeID || sm.votedFor == candidateID
 	if !canVote {
 		sm.logger.Infow("Vote rejected: already voted for another candidate",
-			"currentTerm", sm.currentTerm,
+			"currentTerm", previousTerm,
 			"votedFor", sm.votedFor,
 			"candidateID", candidateID,
 			"nodeID", sm.id)
@@ -706,30 +690,36 @@ func (sm *stateManager) GrantVote(
 	}
 
 	sm.logger.Debugw("Attempting to grant vote",
-		"term", sm.currentTerm,
+		"term", term,
 		"candidateID", candidateID,
 		"currentVotedFor", sm.votedFor,
 		"nodeID", sm.id)
 
-	// Update vote in memory
-	sm.votedFor = candidateID
-
-	// Persist the vote with retry logic
+	// Persist the vote before mutating in-memory state.
 	persistCtx, cancel := context.WithTimeout(ctx, persistOperationTimeout)
 	defer cancel()
 
-	if err := sm.persistStateWithRetry(persistCtx, sm.currentTerm, candidateID); err != nil {
-		sm.logger.Errorw("Failed to persist vote, rolling back",
-			"term", sm.currentTerm,
+	if err := sm.persistStateWithRetry(persistCtx, term, candidateID); err != nil {
+		sm.logger.Errorw("Failed to persist vote",
+			"term", term,
 			"candidateID", candidateID,
 			"error", err,
 			"nodeID", sm.id)
-
-		// Rollback in-memory state
-		sm.votedFor = previousVotedFor
-		sm.currentTerm = previousTerm
-
 		return false
+	}
+
+	sm.applyPersistentStateLocked(term, candidateID)
+	if term > previousTerm {
+		sm.setRoleAndLeaderLocked(types.RoleFollower, unknownNodeID, term)
+		sm.termChangeCount.Add(1)
+		if previousRole != types.RoleFollower {
+			sm.roleChangeCount.Add(1)
+			sm.metrics.ObserveRoleChange(types.RoleFollower, previousRole, term)
+		}
+		sm.metrics.ObserveTerm(term)
+		if previousLeader != unknownNodeID {
+			sm.notifyLeaderChange(unknownNodeID)
+		}
 	}
 
 	sm.logger.Infow("Vote granted and persisted",
