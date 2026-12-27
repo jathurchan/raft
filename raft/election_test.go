@@ -2388,3 +2388,82 @@ func TestElectionManager_HandleRequestVote_PersistErrorDoesNotReplyHigherTerm(t 
 	term, _, _ := realSM.GetState()
 	testutil.AssertEqual(t, types.Term(3), term)
 }
+
+func TestElectionManager_ResetTimerOnHeartbeat_ResetsElectionStateToIdle(t *testing.T) {
+	em, stateMgr, _, _, _, clock, _ := createTestElectionManager(t)
+
+	// Candidate had started voting in term 2, then stepped down to follower.
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+	em.electionState.Store(int32(ElectionStateVoting))
+	em.resetVoteTracking(2)
+	em.recordVoteForTerm(em.id, 2, true)
+
+	em.ResetTimerOnHeartbeat()
+
+	testutil.AssertEqual(
+		t,
+		ElectionStateIdle,
+		ElectionState(em.electionState.Load()),
+		"ResetTimerOnHeartbeat must reset electionState to idle",
+	)
+	em.voteMu.Lock()
+	voteCount := em.voteCount
+	em.voteMu.Unlock()
+	testutil.AssertEqual(t, 0, voteCount, "ResetTimerOnHeartbeat must clear vote tally")
+
+	// After leader later dies and timeout fires, follower must be able to start a new election.
+	clock.Advance(maxElectionBackoff + time.Second)
+	em.defaultHandleElectionTimeout(context.Background())
+	testutil.AssertEqual(
+		t,
+		uint64(1),
+		em.electionCount.Load(),
+		"follower must not be livelocked after candidate step-down",
+	)
+}
+
+func TestElectionManager_RunPreVote_HigherTermStepDownResetsElectionState(t *testing.T) {
+	em, stateMgr, _, networkMgr, _, clock, _ := createTestElectionManager(t)
+
+	em.preVoteEnabled = true
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleCandidate
+	em.electionState.Store(int32(ElectionStateVoting))
+	em.resetVoteTracking(2)
+
+	var calls atomic.Int32
+	networkMgr.sendRequestVoteFunc = func(
+		ctx context.Context,
+		target types.NodeID,
+		args *types.RequestVoteArgs,
+	) (*types.RequestVoteReply, error) {
+		if calls.Add(1) == 1 {
+			// Higher term reply forces step-down to Follower in term 5.
+			return &types.RequestVoteReply{Term: 5, VoteGranted: false}, nil
+		}
+		return &types.RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
+	}
+
+	clock.Advance(maxElectionBackoff + time.Second)
+	em.defaultHandleElectionTimeout(context.Background())
+
+	testutil.AssertEqual(t, types.RoleFollower, stateMgr.currentRole)
+	testutil.AssertEqual(t, types.Term(5), stateMgr.currentTerm)
+	testutil.AssertEqual(
+		t,
+		ElectionStateIdle,
+		ElectionState(em.electionState.Load()),
+		"runPreVote step-down must reset electionState to idle",
+	)
+
+	// Later election timeout must succeed instead of livelocking.
+	clock.Advance(maxElectionBackoff + time.Second)
+	em.defaultHandleElectionTimeout(context.Background())
+	testutil.AssertEqual(
+		t,
+		uint64(1),
+		em.electionCount.Load(),
+		"node must not be permanently livelocked after pre-vote step-down",
+	)
+}
