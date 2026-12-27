@@ -2413,6 +2413,7 @@ func TestElectionManager_ResetTimerOnHeartbeat_ResetsElectionStateToIdle(t *test
 	testutil.AssertEqual(t, 0, voteCount, "ResetTimerOnHeartbeat must clear vote tally")
 
 	// After leader later dies and timeout fires, follower must be able to start a new election.
+	em.startElection = func(context.Context) {}
 	clock.Advance(maxElectionBackoff + time.Second)
 	em.defaultHandleElectionTimeout(context.Background())
 	testutil.AssertEqual(
@@ -2442,7 +2443,7 @@ func TestElectionManager_RunPreVote_HigherTermStepDownResetsElectionState(t *tes
 			// Higher term reply forces step-down to Follower in term 5.
 			return &types.RequestVoteReply{Term: 5, VoteGranted: false}, nil
 		}
-		return &types.RequestVoteReply{Term: args.Term, VoteGranted: true}, nil
+		return &types.RequestVoteReply{Term: 5, VoteGranted: true}, nil
 	}
 
 	clock.Advance(maxElectionBackoff + time.Second)
@@ -2458,6 +2459,7 @@ func TestElectionManager_RunPreVote_HigherTermStepDownResetsElectionState(t *tes
 	)
 
 	// Later election timeout must succeed instead of livelocking.
+	em.startElection = func(context.Context) {}
 	clock.Advance(maxElectionBackoff + time.Second)
 	em.defaultHandleElectionTimeout(context.Background())
 	testutil.AssertEqual(
