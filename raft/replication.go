@@ -215,8 +215,9 @@ type replicationManager struct {
 	logger      logger.Logger
 	clock       Clock
 
-	peerStates       map[types.NodeID]*types.PeerState // Tracks per-peer replication progress
-	heartbeatElapsed int                               // Ticks since last heartbeat broadcast
+	peerStates        map[types.NodeID]*types.PeerState // Tracks per-peer replication progress
+	peerSnapshotTerms map[types.NodeID]types.Term       // Term owning each peer's active snapshot send
+	heartbeatElapsed  int                               // Ticks since last heartbeat broadcast
 
 	leaderLeaseEnabled   bool                       // Whether leader lease-based reads are enabled
 	leaseExpiry          time.Time                  // Timestamp when the current lease expires
@@ -269,8 +270,9 @@ func NewReplicationManager(deps ReplicationManagerDeps) (ReplicationManager, err
 		logger:      deps.Logger,
 		clock:       deps.Clock,
 
-		peerStates:       make(map[types.NodeID]*types.PeerState),
-		replicationLoops: make(map[types.NodeID]*peerReplicationLoop),
+		peerStates:        make(map[types.NodeID]*types.PeerState),
+		peerSnapshotTerms: make(map[types.NodeID]types.Term),
+		replicationLoops:  make(map[types.NodeID]*peerReplicationLoop),
 		heartbeatElapsed: 0,
 
 		leaderLeaseEnabled: deps.Cfg.FeatureFlags.EnableLeaderLease,
@@ -370,6 +372,7 @@ func (rm *replicationManager) InitializeLeaderState() {
 
 	// Initialize peer states for all peers (excluding self)
 	rm.peerStates = make(map[types.NodeID]*types.PeerState)
+	rm.peerSnapshotTerms = make(map[types.NodeID]types.Term)
 	for peerID := range rm.peers {
 		if peerID == rm.id {
 			continue // Skip self
@@ -1425,12 +1428,18 @@ func (rm *replicationManager) initiateSnapshotIfNeeded(
 		"firstLogIndex", firstLogIndex)
 
 	rm.mu.Lock()
+	currentTerm, role, _ := rm.stateMgr.GetStateUnsafe()
+	if role != types.RoleLeader || currentTerm != term {
+		rm.mu.Unlock()
+		return
+	}
 	state, exists := rm.peerStates[peerID]
 	if !exists || state.SnapshotInProgress {
 		rm.mu.Unlock()
 		return
 	}
 	state.SnapshotInProgress = true
+	rm.peerSnapshotTerms[peerID] = term
 	rm.mu.Unlock()
 
 	go rm.snapshotMgr.SendSnapshot(context.Background(), peerID, term)
@@ -2221,6 +2230,47 @@ func (rm *replicationManager) UpdatePeerAfterSnapshotSend(
 	go rm.triggerCommitCheck()
 }
 
+// SetPeerSnapshotInProgressForTerm updates snapshot progress for a peer only if the
+// node is still leader in term. When clearing, it only clears the flag owned by term.
+func (rm *replicationManager) SetPeerSnapshotInProgressForTerm(
+	peerID types.NodeID,
+	term types.Term,
+	inProgress bool,
+) bool {
+	if rm.isShutdown.Load() {
+		return false
+	}
+
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	if rm.isShutdown.Load() {
+		return false
+	}
+	currentTerm, role, _ := rm.stateMgr.GetStateUnsafe()
+	if role != types.RoleLeader || currentTerm != term {
+		return false
+	}
+	if _, exists := rm.peerStates[peerID]; !exists {
+		return false
+	}
+
+	if inProgress {
+		if ownerTerm, active := rm.peerSnapshotTerms[peerID]; active && ownerTerm > term {
+			return false
+		}
+		rm.peerSnapshotTerms[peerID] = term
+		rm.setPeerSnapshotInProgressLocked(peerID, true)
+		return true
+	}
+
+	if ownerTerm, active := rm.peerSnapshotTerms[peerID]; !active || ownerTerm == term {
+		rm.setPeerSnapshotInProgressLocked(peerID, false)
+		delete(rm.peerSnapshotTerms, peerID)
+	}
+	return true
+}
+
 // SetPeerSnapshotInProgress marks snapshot progress for a peer
 func (rm *replicationManager) SetPeerSnapshotInProgress(peerID types.NodeID, inProgress bool) {
 	if rm.isShutdown.Load() {
@@ -2290,6 +2340,7 @@ func (rm *replicationManager) Stop() {
 			rm.logger.Debugw("Clearing peer states", "peerCount", len(rm.peerStates))
 			rm.peerStates = make(map[types.NodeID]*types.PeerState)
 		}
+		rm.peerSnapshotTerms = make(map[types.NodeID]types.Term)
 
 		// Clear leader lease state
 		rm.leaseExpiry = time.Time{}

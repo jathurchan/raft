@@ -1684,9 +1684,13 @@ func TestSnapshotManager_IncomingChunkLifecycleAndStaleProtection(t *testing.T) 
 }
 
 func TestSnapshotManager_SendSnapshot_DoesNotClearNewerTermInProgressFlag(t *testing.T) {
-	sm, mockStore, stateMgr, _, _ := setupSnapshotManager(t)
+	sm, mockStore, _, _, _ := setupSnapshotManager(t)
 	rm, _, rmStateMgr, _, _, _ := setupTestReplicationManager(t)
 	defer rm.Stop()
+
+	// Share the same state manager and mutex between sm and rm, just like a real Raft node.
+	sm.stateMgr = rmStateMgr
+	sm.mu = rm.mu
 
 	rmStateMgr.mu.Lock()
 	rmStateMgr.currentTerm = 5
@@ -1695,8 +1699,6 @@ func TestSnapshotManager_SendSnapshot_DoesNotClearNewerTermInProgressFlag(t *tes
 	rmStateMgr.mu.Unlock()
 	rm.InitializeLeaderState()
 
-	stateMgr.currentTerm = 5
-	stateMgr.currentRole = types.RoleLeader
 	sm.SetReplicationStateUpdater(rm)
 
 	mockStore.hookLoadSnapshot = func(ctx context.Context) (types.SnapshotMetadata, []byte, error) {
@@ -1779,12 +1781,19 @@ func TestSnapshotManager_CaptureZeroIndexNonEmptyDataSkipped(t *testing.T) {
 		truncateCalled.Store(true)
 		return nil
 	}
+	// Real logManager returns (0, nil) for index 0; ensure captureSnapshot skips before GetTerm.
+	var getTermCalled atomic.Bool
+	logMgr.getTermFunc = func(ctx context.Context, index types.Index) (types.Term, error) {
+		getTermCalled.Store(true)
+		return 0, nil
+	}
 	applier.snapshotFunc = func(ctx context.Context) (types.Index, []byte, error) {
 		return 0, []byte("{}"), nil
 	}
 
 	sm.createSnapshot(context.Background())
 
+	testutil.AssertFalse(t, getTermCalled.Load(), "zero-index snapshot must return before calling GetTerm(0)")
 	testutil.AssertFalse(t, mockStore.snapshotSaved, "zero-index non-empty snapshot must not be persisted")
 	testutil.AssertFalse(t, truncateCalled.Load(), "zero-index snapshot must not trigger log truncation")
 }
