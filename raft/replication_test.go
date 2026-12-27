@@ -3046,9 +3046,9 @@ func TestReplicationManager_StaleAppendReplyIgnored(t *testing.T) {
 		stateMgr.mu.Unlock()
 
 		stepDownCh := make(chan types.Term, 2)
-		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term) {
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
 			stepDownCh <- rpcTerm
-			return true, 4
+			return true, 4, nil
 		}
 
 		// Stale reply with reply.Term (3) > rpcTerm (2) but < currentTerm (4) must not trigger step-down.

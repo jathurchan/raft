@@ -1550,7 +1550,7 @@ func TestBecomeLeader_StepsDownWithoutHoldingSharedMutex(t *testing.T) {
 			tt.setup(em, stateMgr)
 
 			steppedDown := false
-			stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) {
+			stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) error {
 				// The real BecomeFollower takes the shared mutex.
 				steppedDown = true
 				testutil.AssertEqual(t, types.Term(3), term)
@@ -1558,6 +1558,7 @@ func TestBecomeLeader_StepsDownWithoutHoldingSharedMutex(t *testing.T) {
 					t.Fatal("shared mutex must not be held")
 				}
 				em.mu.Unlock()
+				return nil
 			}
 
 			em.becomeLeader(context.Background(), 3)
@@ -2095,13 +2096,13 @@ func TestSendVoteRequest(t *testing.T) {
 			}, nil // Peer returns higher term
 		}
 		// Mock CheckTermAndStepDown in stateMgr to perform the step down
-		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term) {
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term, err error) {
 			if rpcTerm > stateMgr.currentTerm {
 				stateMgr.currentTerm = rpcTerm
 				stateMgr.currentRole = types.RoleFollower
-				return true, 5
+				return true, 5, nil
 			}
-			return false, 5
+			return false, 5, nil
 		}
 
 		args := &types.RequestVoteArgs{

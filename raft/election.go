@@ -541,7 +541,13 @@ func (em *electionManager) runPreVote(ctx context.Context, currentTerm types.Ter
 				continue
 			}
 			if result.reply.Term > currentTerm {
-				em.stateMgr.CheckTermAndStepDown(rpcCtx, result.reply.Term, result.peer)
+				if _, _, err := em.stateMgr.CheckTermAndStepDown(rpcCtx, result.reply.Term, result.peer); err != nil {
+					em.logger.Warnw("Failed to persist step-down on higher pre-vote reply term",
+						"from", result.peer,
+						"replyTerm", result.reply.Term,
+						"error", err,
+						"nodeID", em.id)
+				}
 				return false
 			}
 			if result.reply.VoteGranted {
@@ -620,7 +626,13 @@ func (em *electionManager) processVoteReply(
 
 		ctx, cancel := context.WithTimeout(context.Background(), stateTransitionTimeout)
 		defer cancel()
-		em.stateMgr.CheckTermAndStepDown(ctx, reply.Term, fromPeerID)
+		if _, _, err := em.stateMgr.CheckTermAndStepDown(ctx, reply.Term, fromPeerID); err != nil {
+			em.logger.Warnw("Failed to persist step-down on higher vote reply term",
+				"from", fromPeerID,
+				"replyTerm", reply.Term,
+				"error", err,
+				"nodeID", em.id)
+		}
 		em.resetElectionState("higher term in vote reply")
 		em.recordElectionFailure()
 		return
@@ -776,7 +788,12 @@ func (em *electionManager) becomeLeader(ctx context.Context, term types.Term) {
 		em.mu.Unlock()
 		// BecomeFollower takes the shared mutex, so it must run after the release.
 		if stepDown {
-			em.stateMgr.BecomeFollower(context.Background(), currentTerm, unknownNodeID)
+			if err := em.stateMgr.BecomeFollower(context.Background(), currentTerm, unknownNodeID); err != nil {
+				em.logger.Warnw("Failed to persist follower transition from becomeLeader",
+					"term", currentTerm,
+					"error", err,
+					"nodeID", em.id)
+			}
 		}
 	}()
 
@@ -1143,11 +1160,19 @@ func (em *electionManager) HandleRequestVote(
 		"nodeID", em.id)
 
 	// A candidate is not a leader, so the leader becomes unknown.
-	steppedDown, termBeforeCheck := em.stateMgr.CheckTermAndStepDown(
+	steppedDown, termBeforeCheck, err := em.stateMgr.CheckTermAndStepDown(
 		ctx,
 		args.Term,
 		unknownNodeID,
 	)
+	if err != nil {
+		em.logger.Errorw("Failed to persist higher term from vote request",
+			"from", args.CandidateID,
+			"requestTerm", args.Term,
+			"error", err,
+			"nodeID", em.id)
+		return nil, fmt.Errorf("failed to persist higher term %d: %w", args.Term, err)
+	}
 	if steppedDown {
 		em.logger.Infow("Stepped down due to higher term in vote request",
 			"from", args.CandidateID,
