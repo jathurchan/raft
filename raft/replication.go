@@ -983,12 +983,16 @@ func (rm *replicationManager) processEntriesLocked(
 	}
 
 	firstNewIndex := prevLogIndex + 1
+	firstIndex := rm.logMgr.GetFirstIndexUnsafe()
 	lastIndex := rm.logMgr.GetLastIndexUnsafe()
+	commitIndex := rm.stateMgr.GetCommitIndexUnsafe()
 
 	rm.logger.Debugw("Processing entries",
 		"entriesCount", len(entries),
 		"firstNewIndex", firstNewIndex,
+		"firstLogIndex", firstIndex,
 		"lastLogIndex", lastIndex,
+		"commitIndex", commitIndex,
 		"firstEntryIndex", entries[0].Index,
 		"lastEntryIndex", entries[len(entries)-1].Index)
 
@@ -1003,17 +1007,28 @@ func (rm *replicationManager) processEntriesLocked(
 			break
 		}
 
+		// Never treat compacted boundary entries or committed entries as conflicts.
+		if (firstIndex > 1 && currentIndex <= firstIndex) || currentIndex <= commitIndex {
+			continue
+		}
+
 		// Check if existing entry conflicts
 		termCtx, cancel := context.WithTimeout(ctx, defaultTermFetchTimeout)
 		existingTerm, err := rm.logMgr.GetTermUnsafe(termCtx, currentIndex)
 		cancel()
 
 		if err != nil {
+			if errors.Is(err, ErrCompacted) {
+				continue
+			}
 			rm.logger.Warnw("Failed to get term during entry processing",
 				"index", currentIndex,
 				"error", err)
-			conflictIndex = currentIndex
-			break
+			return prevLogIndex, fmt.Errorf(
+				"failed to get term for index %d during entry processing: %w",
+				currentIndex,
+				err,
+			)
 		}
 
 		if existingTerm != entry.Term {
