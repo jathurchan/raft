@@ -95,11 +95,14 @@ func (p profile) String() string {
 
 // harness gives one scenario access to the cluster and collects its measurements.
 type harness struct {
-	t        *testing.T
-	metrics  []string
-	absent   []string
-	failures []string
-	verified bool
+	t         *testing.T
+	group     string
+	name      string
+	metrics   []string
+	absent    []string
+	failures  []string
+	verified  bool
+	porcupine porcupineSummary
 }
 
 func run(ctx context.Context, name string, args ...string) (string, error) {
@@ -434,6 +437,18 @@ func (h *harness) verify() {
 	if !v.Converged {
 		h.failf("replicas did not converge: %v", v.Hashes)
 	}
+
+	var events []historyEvent
+	h.ctl("/history", &events)
+	p := checkPorcupine(h.group, h.name, events)
+	h.porcupine = p
+	h.m("porcupine", fmt.Sprintf("%s (%d ops, %s)", p.Status, p.Ops, p.Duration.Round(time.Millisecond)))
+	if p.Error != "" {
+		h.failf("porcupine visualization failed: %s", p.Error)
+	}
+	if p.Status == "FAIL" {
+		h.failf("history is NOT linearizable (trace saved to docs/porcupine/%s)", p.TraceFile)
+	}
 }
 
 type podInfo struct {
@@ -603,7 +618,7 @@ type scenario struct {
 func TestE2E(t *testing.T) {
 	for _, s := range scenarios() {
 		t.Run(s.group+"/"+s.name, func(t *testing.T) {
-			h := &harness{t: t}
+			h := &harness{t: t, group: s.group, name: s.name}
 			start := time.Now()
 			defer func() {
 				failed := t.Failed()
@@ -1137,11 +1152,12 @@ func testChaos(h *harness) {
 }
 
 type result struct {
-	scenario scenario
-	metrics  []string
-	failures []string
-	duration time.Duration
-	status   string
+	scenario  scenario
+	metrics   []string
+	failures  []string
+	duration  time.Duration
+	status    string
+	porcupine porcupineSummary
 }
 
 type resultsReport struct {
@@ -1159,7 +1175,7 @@ func (r *resultsReport) add(s scenario, h *harness, d time.Duration, failed, ski
 	case skipped:
 		status = "SKIP"
 	}
-	r.results = append(r.results, result{s, h.metrics, h.failures, d, status})
+	r.results = append(r.results, result{s, h.metrics, h.failures, d, status, h.porcupine})
 	r.write()
 }
 
@@ -1249,5 +1265,26 @@ func (r *resultsReport) write() {
 
 	if err := os.WriteFile("RESULTS.md", []byte(b.String()), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, "write RESULTS.md:", err)
+	}
+
+	rows := make([]pageRow, 0, len(r.results))
+	for _, res := range r.results {
+		status := res.porcupine.Status
+		if status == "" {
+			status = "N/A"
+		}
+		rows = append(rows, pageRow{
+			Group:       res.scenario.group,
+			Name:        res.scenario.name,
+			Description: res.scenario.description,
+			Status:      status,
+			Ops:         res.porcupine.Ops,
+			Duration:    res.duration.Round(time.Second).String(),
+			CheckTime:   res.porcupine.Duration.Round(time.Millisecond).String(),
+			TraceFile:   res.porcupine.TraceFile,
+		})
+	}
+	if err := writePorcupineIndex(porcupineDir, rows, commit, r.started); err != nil {
+		fmt.Fprintln(os.Stderr, "write docs/porcupine/index.html:", err)
 	}
 }

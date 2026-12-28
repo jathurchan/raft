@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raft Linearizability Reports</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --ink: #242424;
+      --muted: #6b6b6b;
+      --border: #e6e6e6;
+      --surface: #f9f9f9;
+      --pass-bg: #eef7f1;
+      --pass-ink: #1a7f37;
+      --fail-bg: #fdf0f0;
+      --fail-ink: #cf222e;
+      --na-bg: #f3f3f3;
+      --na-ink: #6b6b6b;
+      --serif: Georgia, Cambria, "Times New Roman", Times, serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 64px 24px 80px;
+    }
+
+    .eyebrow {
+      font-size: 13px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      font-family: var(--serif);
+      font-size: clamp(32px, 5vw, 44px);
+      font-weight: 700;
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      margin: 0 0 16px;
+    }
+
+    .subtitle {
+      font-family: var(--serif);
+      font-size: 19px;
+      line-height: 1.5;
+      color: var(--muted);
+      margin: 0 0 36px;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      padding: 20px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 40px;
+    }
+
+    .stat-label {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .stat-value {
+      font-family: var(--serif);
+      font-size: 26px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    h2 {
+      font-family: var(--serif);
+      font-size: 22px;
+      font-weight: 700;
+      margin: 0 0 16px;
+      letter-spacing: -0.01em;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+
+    th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 10px 8px 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    td {
+      padding: 16px 8px 16px 0;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th.num, td.num, th.right, td.right {
+      text-align: right;
+      white-space: nowrap;
+      padding-right: 0;
+      padding-left: 12px;
+    }
+
+    .scenario-name {
+      font-weight: 600;
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+    }
+
+    .scenario-desc {
+      color: var(--muted);
+      font-size: 13.5px;
+      margin-top: 2px;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+
+    .badge-pass { background: var(--pass-bg); color: var(--pass-ink); }
+    .badge-fail { background: var(--fail-bg); color: var(--fail-ink); }
+    .badge-na   { background: var(--na-bg); color: var(--na-ink); }
+
+    .trace-link {
+      color: var(--ink);
+      text-decoration: none;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1px;
+      font-weight: 500;
+      transition: border-color 0.15s ease;
+    }
+
+    .trace-link:hover {
+      border-color: var(--ink);
+    }
+
+    footer {
+      margin-top: 48px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    footer a {
+      color: var(--muted);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    @media (max-width: 600px) {
+      main { padding: 40px 18px 56px; }
+      .stats { grid-template-columns: 1fr; gap: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Raft Consensus · Porcupine Verification</div>
+    <h1>Linearizability Reports</h1>
+    <p class="subtitle">
+      Interactive client histories recorded across 25 Kubernetes chaos scenarios — pod kills, process crashes, leader freezes, and network partitions — checked with Porcupine.
+    </p>
+
+    <section class="stats">
+      <div>
+        <div class="stat-label">Scenarios Checked</div>
+        <div class="stat-value">25</div>
+      </div>
+      <div>
+        <div class="stat-label">Passed / Failed</div>
+        <div class="stat-value">24 / 0</div>
+      </div>
+      <div>
+        <div class="stat-label">Operations Verified</div>
+        <div class="stat-value">327813</div>
+      </div>
+    </section>
+
+    <h2>Scenarios</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Scenario</th>
+            <th>Group</th>
+            <th class="num">Ops</th>
+            <th>Result</th>
+            <th class="right">Trace</th>
+          </tr>
+        </thead>
+        <tbody>
+        <tr>
+          <td>
+            <div class="scenario-name">cluster_forms</div>
+            <div class="scenario-desc">5 pods start on 5 machines and elect exactly one leader</div>
+          </td>
+          <td class="muted">formation</td>
+          <td class="num">0</td>
+          <td><span class="badge badge-na">N/A</span></td>
+          <td class="right"><span class="muted">—</span></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">replicates_to_all</div>
+            <div class="scenario-desc">Acknowledged writes reach all 5 replicas</div>
+          </td>
+          <td class="muted">formation</td>
+          <td class="num">9197</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="formation_replicates_to_all.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">followers_reject_clients</div>
+            <div class="scenario-desc">Followers refuse client reads and writes</div>
+          </td>
+          <td class="muted">formation</td>
+          <td class="num">3393</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="formation_followers_reject_clients.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">leader_stable_under_load</div>
+            <div class="scenario-desc">No spurious elections during 40s of load</div>
+          </td>
+          <td class="muted">formation</td>
+          <td class="num">18964</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="formation_leader_stable_under_load.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">kill_leader</div>
+            <div class="scenario-desc">Leader pod force-deleted under load</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">4975</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_kill_leader.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">kill_leader_repeatedly</div>
+            <div class="scenario-desc">Leader pod force-deleted 6 times in a row</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">15896</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_kill_leader_repeatedly.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">kill_follower</div>
+            <div class="scenario-desc">Follower pod deleted; the service keeps running</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">5412</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_kill_follower.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">kill_two_followers</div>
+            <div class="scenario-desc">2 followers deleted at once; quorum remains</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">5362</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_kill_two_followers.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">kill_leader_and_follower</div>
+            <div class="scenario-desc">Leader and a follower deleted at once</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">5547</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_kill_leader_and_follower.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">crash_leader_process</div>
+            <div class="scenario-desc">Leader process killed with SIGKILL</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">5447</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_crash_leader_process.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">freeze_leader_machine</div>
+            <div class="scenario-desc">Leader&#39;s machine frozen, then resumed</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">8731</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_freeze_leader_machine.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">full_cluster_restart</div>
+            <div class="scenario-desc">All 5 pods deleted; state recovers from disk</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">9399</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_full_cluster_restart.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">rolling_restart</div>
+            <div class="scenario-desc">Graceful restart of each pod in turn</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">15839</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_rolling_restart.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">snapshot_catch_up</div>
+            <div class="scenario-desc">A lagging follower catches up through a large chunked snapshot</div>
+          </td>
+          <td class="muted">failover</td>
+          <td class="num">10146</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="failover_snapshot_catch_up.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">minority_leader</div>
+            <div class="scenario-desc">Leader stranded with 1 follower (2|3)</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">10493</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_minority_leader.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">minority_leader_prevote_lease</div>
+            <div class="scenario-desc">Same, with PreVote and leader leases on</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">11731</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_minority_leader_prevote_lease.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">isolated_leader</div>
+            <div class="scenario-desc">Leader fully isolated (1|4)</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">6892</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_isolated_leader.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">leader_in_majority</div>
+            <div class="scenario-desc">Leader keeps a quorum (3|2)</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">11907</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_leader_in_majority.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">isolated_follower</div>
+            <div class="scenario-desc">One follower isolated, then healed</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">22882</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_isolated_follower.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">isolated_follower_prevote</div>
+            <div class="scenario-desc">Same with PreVote; the leader must not be disturbed</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">23192</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_isolated_follower_prevote.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">no_quorum_anywhere</div>
+            <div class="scenario-desc">Three-way split (2|2|1); no write may succeed</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">5547</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_no_quorum_anywhere.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">one_way_partition</div>
+            <div class="scenario-desc">Followers can hear the leader, but it cannot hear them</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">14787</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_one_way_partition.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">bridge_partition</div>
+            <div class="scenario-desc">Two sides connected only through one node</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">14201</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_bridge_partition.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">flapping_partitions</div>
+            <div class="scenario-desc">8 rounds of random partitions under load</div>
+          </td>
+          <td class="muted">split_brain</td>
+          <td class="num">38116</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="split_brain_flapping_partitions.html">View trace →</a></td>
+        </tr>
+        <tr>
+          <td>
+            <div class="scenario-name">mixed_faults</div>
+            <div class="scenario-desc">12 random kills, crashes, freezes, and partitions</div>
+          </td>
+          <td class="muted">chaos</td>
+          <td class="num">49757</td>
+          <td><span class="badge badge-pass">PASS</span></td>
+          <td class="right"><a class="trace-link" href="chaos_mixed_faults.html">View trace →</a></td>
+        </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <footer>
+      <span>Commit <code>95a4f78</code> · Generated 2026-12-28</span>
+      <a href="https://github.com/jathurchan/raft">github.com/jathurchan/raft</a>
+    </footer>
+  </main>
+</body>
+</html>

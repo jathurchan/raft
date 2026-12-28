@@ -345,6 +345,10 @@ type client struct {
 	acked map[string]int
 	next  map[string]int
 
+	histMu    sync.Mutex
+	histStart time.Time
+	history   []historyEvent
+
 	running                  atomic.Bool
 	workers                  sync.WaitGroup
 	writesOK, writesErr      atomic.Int64
@@ -442,7 +446,43 @@ func (c *client) read(i int, key string) (int, int, error) {
 	return resp.StatusCode, ver, nil
 }
 
-func (c *client) write(rng *rand.Rand, keys, size int) {
+type historyEvent struct {
+	ClientID int    `json:"clientId"`
+	Key      string `json:"key"`
+	Op       string `json:"op"`
+	Value    int    `json:"value"`
+	Found    bool   `json:"found"`
+	Call     int64  `json:"call"`
+	Return   int64  `json:"return"`
+	Unknown  bool   `json:"unknown,omitempty"`
+}
+
+func (c *client) record(ev historyEvent) {
+	c.histMu.Lock()
+	c.history = append(c.history, ev)
+	c.histMu.Unlock()
+}
+
+func (c *client) exportHistory() []historyEvent {
+	c.histMu.Lock()
+	defer c.histMu.Unlock()
+	out := make([]historyEvent, len(c.history))
+	var maxEnd int64
+	for _, ev := range c.history {
+		if ev.Return > maxEnd {
+			maxEnd = ev.Return
+		}
+	}
+	for i, ev := range c.history {
+		if ev.Unknown {
+			ev.Return = maxEnd
+		}
+		out[i] = ev
+	}
+	return out
+}
+
+func (c *client) write(clientID int, rng *rand.Rand, keys, size int) {
 	l := c.leader()
 	if l < 0 {
 		c.writesErr.Add(1)
@@ -455,18 +495,25 @@ func (c *client) write(rng *rand.Rand, keys, size int) {
 	ver := c.next[key]
 	c.keyMu.Unlock()
 
+	call := time.Since(c.histStart).Nanoseconds()
 	resp, err := c.http.Get(nodeURL(l, fmt.Sprintf("/put?key=%s&ver=%d&size=%d", key, ver, size)))
+	ret := time.Since(c.histStart).Nanoseconds()
 	if err != nil {
+		c.record(historyEvent{ClientID: clientID, Key: key, Op: "put", Value: ver, Call: call, Return: ret, Unknown: true})
 		c.writesErr.Add(1)
 		return
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusMisdirectedRequest && resp.StatusCode != http.StatusConflict {
+			c.record(historyEvent{ClientID: clientID, Key: key, Op: "put", Value: ver, Call: call, Return: ret, Unknown: true})
+		}
 		c.writesErr.Add(1)
 		return
 	}
 
+	c.record(historyEvent{ClientID: clientID, Key: key, Op: "put", Value: ver, Call: call, Return: ret})
 	c.writesOK.Add(1)
 	recordGap(&c.lastWrite, &c.maxWriteGap)
 	c.keyMu.Lock()
@@ -476,7 +523,7 @@ func (c *client) write(rng *rand.Rand, keys, size int) {
 	c.keyMu.Unlock()
 }
 
-func (c *client) readChecked(rng *rand.Rand, keys int) {
+func (c *client) readChecked(clientID int, rng *rand.Rand, keys int) {
 	l := c.leader()
 	if l < 0 {
 		c.readsErr.Add(1)
@@ -488,11 +535,22 @@ func (c *client) readChecked(rng *rand.Rand, keys int) {
 	want := c.acked[key]
 	c.keyMu.Unlock()
 
+	call := time.Since(c.histStart).Nanoseconds()
 	code, ver, err := c.read(l, key)
+	ret := time.Since(c.histStart).Nanoseconds()
 	if err != nil || (code != http.StatusOK && code != http.StatusNotFound) {
 		c.readsErr.Add(1)
 		return
 	}
+	c.record(historyEvent{
+		ClientID: clientID,
+		Key:      key,
+		Op:       "get",
+		Value:    ver,
+		Found:    code == http.StatusOK,
+		Call:     call,
+		Return:   ret,
+	})
 	if (code == http.StatusNotFound && want > 0) || ver < want {
 		c.stale.Add(1)
 		c.keyMu.Lock()
@@ -516,25 +574,25 @@ func (c *client) startLoad(writers, readers, keys, size int) {
 	c.running.Store(true)
 	for w := range writers {
 		c.workers.Add(1)
-		go func(seed int64) {
+		go func(id int, seed int64) {
 			defer c.workers.Done()
 			rng := rand.New(rand.NewSource(seed))
 			for c.running.Load() {
 				time.Sleep(25 * time.Millisecond)
-				c.write(rng, keys, size)
+				c.write(id, rng, keys, size)
 			}
-		}(int64(w + 1))
+		}(w, int64(w+1))
 	}
 	for r := range readers {
 		c.workers.Add(1)
-		go func(seed int64) {
+		go func(id int, seed int64) {
 			defer c.workers.Done()
 			rng := rand.New(rand.NewSource(seed))
 			for c.running.Load() {
 				time.Sleep(10 * time.Millisecond)
-				c.readChecked(rng, keys)
+				c.readChecked(id, rng, keys)
 			}
-		}(int64(r + 1000))
+		}(writers+r, int64(r+1000))
 	}
 }
 
@@ -677,6 +735,7 @@ func runClient() {
 		leaderTerms: map[uint64]string{},
 		acked:       map[string]int{},
 		next:        map[string]int{},
+		histStart:   time.Now(),
 	}
 	for i := range clusterSize {
 		go c.pollNode(i)
@@ -690,6 +749,7 @@ func runClient() {
 		c.startLoad(queryInt(r, "writers", 4), queryInt(r, "readers", 4), queryInt(r, "keys", 1000), queryInt(r, "size", 1000))
 	})
 	mux.HandleFunc("/load/stats", func(w http.ResponseWriter, _ *http.Request) { reply(w, c.stats()) })
+	mux.HandleFunc("/history", func(w http.ResponseWriter, _ *http.Request) { reply(w, c.exportHistory()) })
 	mux.HandleFunc("/verify", func(w http.ResponseWriter, r *http.Request) {
 		var absent []string
 		if a := r.URL.Query().Get("absent"); a != "" {
