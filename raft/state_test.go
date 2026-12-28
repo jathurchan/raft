@@ -206,40 +206,21 @@ func TestStateManager_Initialize_Success(t *testing.T) {
 	testutil.AssertEqual(t, expectedState.CurrentTerm, metrics.termObservations[0])
 }
 
-func TestStateManager_Initialize_LoadError_InitializesDefaults(t *testing.T) {
-	sm, storage, metrics := createTestStateManager(t)
-
-	// Set up storage to return an error on load
-	storage.hookLoadState = func(ctx context.Context) (types.PersistentState, error) {
-		return types.PersistentState{}, errors.New("storage error")
-	}
-
-	err := sm.Initialize(context.Background())
-	testutil.AssertNoError(t, err)
-
-	// Should initialize with defaults
-	testutil.AssertEqual(t, types.Term(0), sm.currentTerm)
-	testutil.AssertEqual(t, unknownNodeID, sm.votedFor)
-	testutil.AssertEqual(t, types.RoleFollower, sm.role)
-
-	// Check metrics were updated with default values
-	testutil.AssertLen(t, metrics.termObservations, 1)
-	testutil.AssertEqual(t, types.Term(0), metrics.termObservations[0])
-}
-
-func TestStateManager_Initialize_DefaultStatePersistError(t *testing.T) {
+func TestStateManager_Initialize_LoadError_FailsWithoutOverwritingState(t *testing.T) {
 	sm, storage, _ := createTestStateManager(t)
 
-	// Set up storage to return an error on both load and save
+	saveCalled := false
 	storage.hookLoadState = func(ctx context.Context) (types.PersistentState, error) {
-		return types.PersistentState{}, errors.New("load error")
+		return types.PersistentState{}, errors.New("corrupt state file")
 	}
 	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
-		return errors.New("save error")
+		saveCalled = true
+		return nil
 	}
 
 	err := sm.Initialize(context.Background())
 	testutil.AssertError(t, err)
+	testutil.AssertFalse(t, saveCalled, "Initialize must not overwrite persisted state on load error")
 }
 
 func TestStateManager_Initialize_ShuttingDown(t *testing.T) {
@@ -525,7 +506,7 @@ func TestStateManager_BecomeFollower_HigherTerm(t *testing.T) {
 	sm.role = types.RoleCandidate
 	leaderID := types.NodeID("new-leader")
 
-	sm.BecomeFollower(context.Background(), 5, leaderID)
+	testutil.AssertNoError(t, sm.BecomeFollower(context.Background(), 5, leaderID))
 
 	testutil.AssertEqual(t, types.Term(5), sm.currentTerm)
 	testutil.AssertEqual(t, types.RoleFollower, sm.role)
@@ -555,7 +536,7 @@ func TestStateManager_BecomeFollower_SameTerm(t *testing.T) {
 
 	originalState := storage.state
 
-	sm.BecomeFollower(context.Background(), 5, leaderID)
+	testutil.AssertNoError(t, sm.BecomeFollower(context.Background(), 5, leaderID))
 
 	testutil.AssertEqual(t, types.Term(5), sm.currentTerm)
 	testutil.AssertEqual(t, types.RoleFollower, sm.role)
@@ -573,7 +554,7 @@ func TestStateManager_BecomeFollower_LeaderChangeNotification(t *testing.T) {
 	newLeader := types.NodeID("new-leader")
 
 	sm.leaderID = oldLeader
-	sm.BecomeFollower(context.Background(), 3, newLeader)
+	testutil.AssertNoError(t, sm.BecomeFollower(context.Background(), 3, newLeader))
 
 	// Check leader change notification was sent
 	select {
@@ -588,7 +569,7 @@ func TestStateManager_BecomeFollower_ShuttingDown(t *testing.T) {
 	sm, _, _, isShutdown := createTestStateManagerWithShutdown(t)
 
 	isShutdown.Store(true)
-	sm.BecomeFollower(context.Background(), 5, types.NodeID("leader"))
+	testutil.AssertNoError(t, sm.BecomeFollower(context.Background(), 5, types.NodeID("leader")))
 
 	// Should not change state when shutting down
 	testutil.AssertEqual(t, types.Term(0), sm.currentTerm)
@@ -604,8 +585,9 @@ func TestStateManager_CheckTermAndStepDown_HigherTerm(t *testing.T) {
 	sm.role = types.RoleLeader
 	rpcLeader := types.NodeID("new-leader")
 
-	steppedDown, prevTerm := sm.CheckTermAndStepDown(context.Background(), 5, rpcLeader)
+	steppedDown, prevTerm, err := sm.CheckTermAndStepDown(context.Background(), 5, rpcLeader)
 
+	testutil.AssertNoError(t, err)
 	testutil.AssertTrue(t, steppedDown)
 	testutil.AssertEqual(t, types.Term(3), prevTerm)
 	testutil.AssertEqual(t, types.Term(5), sm.currentTerm)
@@ -637,16 +619,18 @@ func TestStateManager_CheckTermAndStepDown_LowerOrEqualTerm(t *testing.T) {
 	sm.role = types.RoleLeader
 
 	// Test with lower term
-	steppedDown, prevTerm := sm.CheckTermAndStepDown(
+	steppedDown, prevTerm, err := sm.CheckTermAndStepDown(
 		context.Background(),
 		3,
 		types.NodeID("leader"),
 	)
+	testutil.AssertNoError(t, err)
 	testutil.AssertFalse(t, steppedDown)
 	testutil.AssertEqual(t, types.Term(5), prevTerm)
 
 	// Test with equal term
-	steppedDown, prevTerm = sm.CheckTermAndStepDown(context.Background(), 5, types.NodeID("leader"))
+	steppedDown, prevTerm, err = sm.CheckTermAndStepDown(context.Background(), 5, types.NodeID("leader"))
+	testutil.AssertNoError(t, err)
 	testutil.AssertFalse(t, steppedDown)
 	testutil.AssertEqual(t, types.Term(5), prevTerm)
 
@@ -661,12 +645,13 @@ func TestStateManager_CheckTermAndStepDown_ShuttingDown(t *testing.T) {
 	sm.currentTerm = 3
 	isShutdown.Store(true)
 
-	steppedDown, prevTerm := sm.CheckTermAndStepDown(
+	steppedDown, prevTerm, err := sm.CheckTermAndStepDown(
 		context.Background(),
 		5,
 		types.NodeID("leader"),
 	)
 
+	testutil.AssertNoError(t, err)
 	testutil.AssertFalse(t, steppedDown)
 	testutil.AssertEqual(t, types.Term(3), prevTerm)
 }
@@ -1382,7 +1367,7 @@ func TestStateManager_ConcurrentAccess(t *testing.T) {
 	go func() {
 		for i := range 10 {
 			sm.BecomeCandidate(context.Background(), ElectionReasonTimeout)
-			sm.BecomeFollower(context.Background(), types.Term(i+1), types.NodeID("leader"))
+			_ = sm.BecomeFollower(context.Background(), types.Term(i+1), types.NodeID("leader"))
 		}
 		done <- true
 	}()
@@ -1395,4 +1380,90 @@ func TestStateManager_ConcurrentAccess(t *testing.T) {
 	// Verify state is still consistent
 	issues := sm.ValidateState()
 	testutil.AssertLen(t, issues, 0)
+}
+
+func TestStateManager_BecomeCandidate_PersistErrorPreservesVotedFor(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.votedFor = types.NodeID("cand-A")
+	sm.role = types.RoleFollower
+	sm.leaderID = types.NodeID("leader-1")
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	ok := sm.BecomeCandidate(context.Background(), ElectionReasonTimeout)
+	testutil.AssertFalse(t, ok)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.NodeID("cand-A"), sm.votedFor)
+	testutil.AssertEqual(t, types.RoleFollower, sm.role)
+	testutil.AssertEqual(t, types.NodeID("leader-1"), sm.leaderID)
+
+	// Re-enable persistence and ensure we cannot double-vote for cand-B in term 3.
+	storage.hookSaveState = nil
+	granted := sm.GrantVote(context.Background(), types.NodeID("cand-B"), 3)
+	testutil.AssertFalse(t, granted, "must not grant a second vote in term 3 after rollback")
+}
+
+func TestStateManager_CompareAndUpdateTerm_PersistErrorPreservesVotedFor(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.votedFor = types.NodeID("cand-A")
+	sm.role = types.RoleFollower
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	updated, term := sm.CompareAndUpdateTerm(context.Background(), 4)
+	testutil.AssertFalse(t, updated)
+	testutil.AssertEqual(t, types.Term(3), term)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.NodeID("cand-A"), sm.votedFor)
+	testutil.AssertEqual(t, uint64(0), sm.termChangeCount.Load())
+}
+
+func TestStateManager_CheckTermAndStepDown_PersistErrorDoesNotAdvanceTerm(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleLeader
+	sm.votedFor = testNodeID
+	sm.leaderID = testNodeID
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	steppedDown, prevTerm, err := sm.CheckTermAndStepDown(context.Background(), 5, types.NodeID("peer-2"))
+	testutil.AssertError(t, err)
+	testutil.AssertFalse(t, steppedDown)
+	testutil.AssertEqual(t, types.Term(3), prevTerm)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleLeader, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.votedFor)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
+}
+
+func TestStateManager_BecomeFollower_PersistErrorDoesNotAdvanceTerm(t *testing.T) {
+	sm, storage, _ := createTestStateManager(t)
+
+	sm.currentTerm = 3
+	sm.role = types.RoleLeader
+	sm.votedFor = testNodeID
+	sm.leaderID = testNodeID
+
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	err := sm.BecomeFollower(context.Background(), 5, types.NodeID("peer-2"))
+	testutil.AssertError(t, err)
+	testutil.AssertEqual(t, types.Term(3), sm.currentTerm)
+	testutil.AssertEqual(t, types.RoleLeader, sm.role)
+	testutil.AssertEqual(t, testNodeID, sm.votedFor)
+	testutil.AssertEqual(t, testNodeID, sm.leaderID)
 }

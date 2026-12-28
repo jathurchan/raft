@@ -1550,7 +1550,7 @@ func TestBecomeLeader_StepsDownWithoutHoldingSharedMutex(t *testing.T) {
 			tt.setup(em, stateMgr)
 
 			steppedDown := false
-			stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) {
+			stateMgr.becomeFollowerFunc = func(ctx context.Context, term types.Term, leaderID types.NodeID) error {
 				// The real BecomeFollower takes the shared mutex.
 				steppedDown = true
 				testutil.AssertEqual(t, types.Term(3), term)
@@ -1558,6 +1558,7 @@ func TestBecomeLeader_StepsDownWithoutHoldingSharedMutex(t *testing.T) {
 					t.Fatal("shared mutex must not be held")
 				}
 				em.mu.Unlock()
+				return nil
 			}
 
 			em.becomeLeader(context.Background(), 3)
@@ -2095,13 +2096,13 @@ func TestSendVoteRequest(t *testing.T) {
 			}, nil // Peer returns higher term
 		}
 		// Mock CheckTermAndStepDown in stateMgr to perform the step down
-		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term) {
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term, err error) {
 			if rpcTerm > stateMgr.currentTerm {
 				stateMgr.currentTerm = rpcTerm
 				stateMgr.currentRole = types.RoleFollower
-				return true, 5
+				return true, 5, nil
 			}
-			return false, 5
+			return false, 5, nil
 		}
 
 		args := &types.RequestVoteArgs{
@@ -2353,4 +2354,37 @@ func TestElectionManagerEdgeCases(t *testing.T) {
 			"Should not have quorum when quorum size > available votes",
 		)
 	})
+}
+
+func TestElectionManager_HandleRequestVote_PersistErrorDoesNotReplyHigherTerm(t *testing.T) {
+	em, _, _, _, _, _, _ := createTestElectionManager(t)
+
+	storage := newMockStorage()
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             em.id,
+		Mu:             em.mu,
+		IsShutdown:     em.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        storage,
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 3
+	realSM.(*stateManager).role = types.RoleFollower
+	em.stateMgr = realSM
+
+	reply, err := em.HandleRequestVote(context.Background(), &types.RequestVoteArgs{
+		Term:        5,
+		CandidateID: "cand-2",
+	})
+	testutil.AssertError(t, err, "expected error when persisting higher term fails")
+	testutil.AssertTrue(t, reply == nil, "expected nil reply when persisting higher term fails")
+	term, _, _ := realSM.GetState()
+	testutil.AssertEqual(t, types.Term(3), term)
 }

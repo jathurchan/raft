@@ -717,7 +717,12 @@ func (sm *snapshotManager) processInstallSnapshot(
 	ctx context.Context,
 	args *types.InstallSnapshotArgs,
 ) (*types.InstallSnapshotReply, error) { //
-	steppedDown, _ := sm.stateMgr.CheckTermAndStepDown(ctx, args.Term, args.LeaderID)
+	steppedDown, _, err := sm.stateMgr.CheckTermAndStepDown(ctx, args.Term, args.LeaderID)
+	if err != nil {
+		sm.logger.Errorw("Failed to persist higher term from InstallSnapshot RPC",
+			"from", args.LeaderID, "rpcTerm", args.Term, "error", err)
+		return nil, fmt.Errorf("failed to persist higher term %d: %w", args.Term, err)
+	}
 	currentTerm, currentRole, currentLeader := sm.stateMgr.GetState()
 	reply := &types.InstallSnapshotReply{Term: currentTerm}
 
@@ -743,7 +748,11 @@ func (sm *snapshotManager) processInstallSnapshot(
 			"previousRole",
 			currentRole,
 		)
-		sm.stateMgr.BecomeFollower(ctx, currentTerm, args.LeaderID)
+		if err := sm.stateMgr.BecomeFollower(ctx, currentTerm, args.LeaderID); err != nil {
+			sm.logger.Errorw("Failed to persist follower state from InstallSnapshot RPC",
+				"from", args.LeaderID, "term", currentTerm, "error", err)
+			return nil, fmt.Errorf("failed to persist follower state for term %d: %w", currentTerm, err)
+		}
 		currentTerm, _, _ = sm.stateMgr.GetState()
 		reply.Term = currentTerm
 	}
@@ -1187,7 +1196,10 @@ func (sm *snapshotManager) processSnapshotReply(
 		)
 		sm.mu.Unlock()
 		// BecomeFollower takes the shared mutex, so it must run after the release.
-		sm.stateMgr.BecomeFollower(context.Background(), reply.Term, unknownNodeID)
+		if err := sm.stateMgr.BecomeFollower(context.Background(), reply.Term, unknownNodeID); err != nil {
+			sm.logger.Warnw("Failed to persist follower transition on InstallSnapshot reply",
+				"peer", peer, "replyTerm", reply.Term, "error", err)
+		}
 		sm.metrics.ObserveSnapshot(SnapshotActionSend, SnapshotStatusFailure,
 			"peer", string(peer), "reason", "higher_term_reply")
 		return

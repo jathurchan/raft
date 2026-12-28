@@ -3046,9 +3046,9 @@ func TestReplicationManager_StaleAppendReplyIgnored(t *testing.T) {
 		stateMgr.mu.Unlock()
 
 		stepDownCh := make(chan types.Term, 2)
-		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term) {
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
 			stepDownCh <- rpcTerm
-			return true, 4
+			return true, 4, nil
 		}
 
 		// Stale reply with reply.Term (3) > rpcTerm (2) but < currentTerm (4) must not trigger step-down.
@@ -3459,4 +3459,38 @@ func TestReplicationManager_IsEntryFromCurrentTerm_HoldsReadLock(t *testing.T) {
 		testutil.AssertEqual(t, types.Index(3), prevIndex)
 		testutil.AssertEqual(t, types.Term(3), prevTerm)
 	})
+}
+
+func TestReplicationManager_HandleAppendEntries_PersistErrorDoesNotReplyHigherTerm(t *testing.T) {
+	rm, _, _, _, _, _ := setupTestReplicationManager(t)
+	defer rm.Stop()
+
+	storage := newMockStorage()
+	storage.hookSaveState = func(ctx context.Context, state types.PersistentState) error {
+		return errors.New("disk full")
+	}
+
+	realSM, err := NewStateManager(StateManagerDeps{
+		ID:             rm.id,
+		Mu:             rm.mu,
+		IsShutdown:     rm.isShutdown,
+		LeaderChangeCh: make(chan types.NodeID, 1),
+		Logger:         logger.NewNoOpLogger(),
+		Metrics:        newMockMetrics(),
+		Clock:          newMockClock(),
+		Storage:        storage,
+	})
+	testutil.RequireNoError(t, err)
+	realSM.(*stateManager).currentTerm = 3
+	realSM.(*stateManager).role = types.RoleFollower
+	rm.stateMgr = realSM
+
+	reply, err := rm.HandleAppendEntries(context.Background(), &types.AppendEntriesArgs{
+		Term:     5,
+		LeaderID: "leader-2",
+	})
+	testutil.AssertError(t, err, "expected error when persisting higher term fails")
+	testutil.AssertTrue(t, reply == nil, "expected nil reply when persisting higher term fails")
+	term, _, _ := realSM.GetState()
+	testutil.AssertEqual(t, types.Term(3), term)
 }

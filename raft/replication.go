@@ -761,7 +761,12 @@ func (rm *replicationManager) sendSingleHeartbeatAndWait(
 				defaultTermFetchTimeout,
 			)
 			defer stepCancel()
-			rm.stateMgr.CheckTermAndStepDown(stepCtx, reply.Term, peerID)
+			if _, _, err := rm.stateMgr.CheckTermAndStepDown(stepCtx, reply.Term, peerID); err != nil {
+				rm.logger.Warnw("Failed to persist step-down on higher heartbeat reply term",
+					"peerID", peerID,
+					"replyTerm", reply.Term,
+					"error", err)
+			}
 		}()
 		return false
 	}
@@ -808,11 +813,18 @@ func (rm *replicationManager) HandleAppendEntries(
 		"leaderCommit", args.LeaderCommit)
 
 	// Step down if we see a higher term
-	steppedDown, previousTerm := rm.stateMgr.CheckTermAndStepDown(
-		context.Background(), // Use background context for persistence
+	steppedDown, previousTerm, err := rm.stateMgr.CheckTermAndStepDown(
+		ctx,
 		args.Term,
 		args.LeaderID,
 	)
+	if err != nil {
+		rm.logger.Errorw("Failed to persist higher term from AppendEntries",
+			"fromLeader", args.LeaderID,
+			"rpcTerm", args.Term,
+			"error", err)
+		return nil, fmt.Errorf("failed to persist higher term %d: %w", args.Term, err)
+	}
 
 	if steppedDown {
 		rm.logger.Infow("Stepped down due to higher term in AppendEntries",
@@ -841,7 +853,13 @@ func (rm *replicationManager) HandleAppendEntries(
 			"term", currentTerm,
 			"previousRole", currentRole,
 			"leaderHint", args.LeaderID)
-		rm.stateMgr.BecomeFollower(context.Background(), currentTerm, args.LeaderID)
+		if err := rm.stateMgr.BecomeFollower(ctx, currentTerm, args.LeaderID); err != nil {
+			rm.logger.Errorw("Failed to persist follower state from AppendEntries",
+				"fromLeader", args.LeaderID,
+				"term", currentTerm,
+				"error", err)
+			return nil, fmt.Errorf("failed to persist follower state for term %d: %w", currentTerm, err)
+		}
 	}
 
 	// Process the request under lock to prevent races
@@ -1587,7 +1605,12 @@ func (rm *replicationManager) handleAppendReply(
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTermFetchTimeout)
 			defer cancel()
-			rm.stateMgr.CheckTermAndStepDown(ctx, reply.Term, peerID)
+			if _, _, err := rm.stateMgr.CheckTermAndStepDown(ctx, reply.Term, peerID); err != nil {
+				rm.logger.Warnw("Failed to persist step-down on higher AppendEntries reply term",
+					"peerID", peerID,
+					"replyTerm", reply.Term,
+					"error", err)
+			}
 		}()
 		return false
 	}

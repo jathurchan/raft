@@ -1048,8 +1048,8 @@ type mockStateManager struct {
 	initializeFunc              func(ctx context.Context) error
 	getStateFunc                func() (types.Term, types.NodeRole, types.NodeID)
 	getStateUnsafeFunc          func() (types.Term, types.NodeRole, types.NodeID)
-	checkTermAndStepDownFunc    func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term)
-	becomeFollowerFunc          func(ctx context.Context, term types.Term, leaderID types.NodeID)
+	checkTermAndStepDownFunc    func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (steppedDown bool, previousTerm types.Term, err error)
+	becomeFollowerFunc          func(ctx context.Context, term types.Term, leaderID types.NodeID) error
 	becomeLeaderFunc            func(ctx context.Context) bool
 	becomeCandidateFunc         func(ctx context.Context, reason ElectionReason) bool
 	becomeCandidateForTermFunc  func(ctx context.Context, term types.Term) bool
@@ -1174,10 +1174,9 @@ func (m *mockStateManager) BecomeFollower(
 	ctx context.Context,
 	term types.Term,
 	leaderID types.NodeID,
-) {
+) error {
 	if m.becomeFollowerFunc != nil {
-		m.becomeFollowerFunc(ctx, term, leaderID)
-		return
+		return m.becomeFollowerFunc(ctx, term, leaderID)
 	}
 
 	m.mu.Lock()
@@ -1187,18 +1186,19 @@ func (m *mockStateManager) BecomeFollower(
 		m.currentTerm = term
 		m.votedFor = "" // Reset vote when term increases
 	} else if term < m.currentTerm {
-		return // Ignore stale calls
+		return nil // Ignore stale calls
 	}
 	m.currentRole = types.RoleFollower
 	m.leaderID = leaderID
 	m.lastRoleChange = time.Now()
+	return nil
 }
 
 func (m *mockStateManager) CheckTermAndStepDown(
 	ctx context.Context,
 	rpcTerm types.Term,
 	rpcLeader types.NodeID,
-) (bool, types.Term) {
+) (bool, types.Term, error) {
 	if m.checkTermAndStepDownFunc != nil {
 		return m.checkTermAndStepDownFunc(ctx, rpcTerm, rpcLeader)
 	}
@@ -1222,7 +1222,7 @@ func (m *mockStateManager) CheckTermAndStepDown(
 			m.leaderID = rpcLeader // Update leader hint if already follower
 		}
 	}
-	return m.steppedDown, prevTerm
+	return m.steppedDown, prevTerm, nil
 }
 
 func (m *mockStateManager) GrantVote(

@@ -74,18 +74,18 @@ type StateManager interface {
 	BecomeLeaderUnsafe(ctx context.Context) bool
 
 	// BecomeFollower transitions to Follower with given term and leader.
-	// If term is higher, updates and persists new term; otherwise, just updates state.
-	// Handles rollback on failure.
-	BecomeFollower(ctx context.Context, term types.Term, leaderID types.NodeID)
+	// If term is higher, persists the new term before updating in-memory state.
+	// Returns an error if persistence fails (leaving in-memory state unchanged).
+	BecomeFollower(ctx context.Context, term types.Term, leaderID types.NodeID) error
 
 	// CheckTermAndStepDown compares the given term with local state.
-	// If higher, steps down to Follower, persists new term, and returns true.
-	// Otherwise, returns false.
+	// If higher, persists the new term before stepping down to Follower and returns true.
+	// Returns an error if persistence fails (leaving in-memory state unchanged).
 	CheckTermAndStepDown(
 		ctx context.Context,
 		rpcTerm types.Term,
 		rpcLeader types.NodeID,
-	) (steppedDown bool, previousTerm types.Term)
+	) (steppedDown bool, previousTerm types.Term, err error)
 
 	// GrantVote attempts to grant a vote to the candidate.
 	// Applies Raft voting rules and persists changes if vote is granted.
@@ -269,13 +269,9 @@ func (sm *stateManager) Initialize(ctx context.Context) error {
 	defer cancel()
 
 	if err := sm.loadPersistedState(loadCtx); err != nil {
-		sm.logger.Errorw("Failed to load persisted state, initializing defaults",
+		sm.logger.Errorw("Failed to load persisted state",
 			"error", err, "nodeID", sm.id)
-
-		// Try to initialize with defaults
-		if initErr := sm.initializeDefaultState(loadCtx); initErr != nil {
-			return fmt.Errorf("failed to initialize default state: %w", initErr)
-		}
+		return fmt.Errorf("failed to initialize state manager: %w", err)
 	}
 
 	// Log initial state
@@ -309,31 +305,6 @@ func (sm *stateManager) loadPersistedState(ctx context.Context) error {
 		"nodeID", sm.id)
 
 	sm.metrics.ObserveTerm(state.CurrentTerm)
-	return nil
-}
-
-// initializeDefaultState sets up default state when persistence fails
-func (sm *stateManager) initializeDefaultState(ctx context.Context) error {
-	initialTerm := types.Term(0)
-	initialVotedFor := unknownNodeID
-
-	sm.mu.Lock()
-	sm.applyPersistentStateLocked(initialTerm, initialVotedFor)
-	sm.role = types.RoleFollower
-	sm.leaderID = unknownNodeID
-	sm.mu.Unlock()
-
-	if err := sm.persistState(ctx, initialTerm, initialVotedFor); err != nil {
-		sm.logger.Errorw("Failed to persist initial default state", "error", err)
-		return fmt.Errorf("failed to persist initial default state: %w", err)
-	}
-
-	sm.logger.Infow("Initialized and persisted default state",
-		"term", initialTerm,
-		"votedFor", initialVotedFor,
-		"nodeID", sm.id)
-
-	sm.metrics.ObserveTerm(initialTerm)
 	return nil
 }
 
@@ -410,21 +381,18 @@ func (sm *stateManager) BecomeCandidate(ctx context.Context, reason ElectionReas
 		"reason", reason,
 		"nodeID", sm.id)
 
-	// Start election process
-	sm.startElectionLocked()
-
-	// Persist the new state
+	// Persist the new state before mutating in-memory term/votedFor so a failure
+	// never loses a prior vote in currentTerm.
 	if err := sm.persistState(transitionCtx, newTerm, sm.id); err != nil {
-		sm.logger.Errorw("Failed to persist candidate state, rolling back",
+		sm.logger.Errorw("Failed to persist candidate state",
 			"term", newTerm,
 			"error", err,
 			"nodeID", sm.id)
-
-		// Rollback to previous state
-		sm.applyPersistentStateLocked(currentTerm, unknownNodeID)
-		sm.setRoleAndLeaderLocked(types.RoleFollower, unknownNodeID, currentTerm)
 		return false
 	}
+
+	// Start election process
+	sm.startElectionLocked()
 
 	sm.logger.Infow("Successfully became candidate",
 		"term", newTerm,
@@ -552,11 +520,11 @@ func (sm *stateManager) BecomeFollower(
 	ctx context.Context,
 	term types.Term,
 	leaderID types.NodeID,
-) {
+) error {
 	if sm.isShutdown.Load() {
 		sm.logger.Debugw("Cannot become follower: node shutting down",
 			"term", term, "leader", leaderID, "nodeID", sm.id)
-		return
+		return nil
 	}
 
 	sm.mu.Lock()
@@ -572,21 +540,20 @@ func (sm *stateManager) BecomeFollower(
 		"newLeader", leaderID,
 		"nodeID", sm.id)
 
-	// Update term if necessary
+	// Persist higher term before mutating in-memory state.
 	if term > currentTerm {
-		sm.applyPersistentStateLocked(term, unknownNodeID)
-		sm.termChangeCount.Add(1)
-		sm.metrics.ObserveTerm(term)
-
-		// Persist the new term
 		persistCtx, cancel := context.WithTimeout(ctx, persistOperationTimeout)
 		defer cancel()
 
 		if err := sm.persistState(persistCtx, term, unknownNodeID); err != nil {
 			sm.logger.Errorw("Failed to persist follower state",
 				"term", term, "error", err, "nodeID", sm.id)
-			// Continue despite persistence error - state is still updated in memory
+			return fmt.Errorf("failed to persist follower state for term %d: %w", term, err)
 		}
+
+		sm.applyPersistentStateLocked(term, unknownNodeID)
+		sm.termChangeCount.Add(1)
+		sm.metrics.ObserveTerm(term)
 	}
 
 	// Update role and leader
@@ -608,6 +575,8 @@ func (sm *stateManager) BecomeFollower(
 	if currentLeader != leaderID {
 		sm.notifyLeaderChange(leaderID)
 	}
+
+	return nil
 }
 
 // CheckTermAndStepDown checks if we should step down due to a higher term
@@ -615,12 +584,12 @@ func (sm *stateManager) CheckTermAndStepDown(
 	ctx context.Context,
 	rpcTerm types.Term,
 	rpcLeader types.NodeID,
-) (steppedDown bool, previousTerm types.Term) {
+) (steppedDown bool, previousTerm types.Term, err error) {
 	if sm.isShutdown.Load() {
 		sm.mu.RLock()
 		currentTerm := sm.currentTerm
 		sm.mu.RUnlock()
-		return false, currentTerm
+		return false, currentTerm, nil
 	}
 
 	sm.mu.Lock()
@@ -629,7 +598,7 @@ func (sm *stateManager) CheckTermAndStepDown(
 	currentTerm, currentRole, _ := sm.GetStateUnsafe()
 
 	if rpcTerm <= currentTerm {
-		return false, currentTerm
+		return false, currentTerm, nil
 	}
 
 	sm.logger.Infow("Stepping down due to higher term",
@@ -639,19 +608,23 @@ func (sm *stateManager) CheckTermAndStepDown(
 		"rpcLeader", rpcLeader,
 		"nodeID", sm.id)
 
-	// Update to higher term and reset vote
-	sm.applyPersistentStateLocked(rpcTerm, unknownNodeID)
-	sm.setRoleAndLeaderLocked(types.RoleFollower, rpcLeader, rpcTerm)
-
-	// Persist the new state
+	// Persist the higher term before mutating in-memory state.
 	persistCtx, cancel := context.WithTimeout(ctx, persistOperationTimeout)
 	defer cancel()
 
 	if err := sm.persistState(persistCtx, rpcTerm, unknownNodeID); err != nil {
 		sm.logger.Errorw("Failed to persist step-down state",
 			"term", rpcTerm, "error", err, "nodeID", sm.id)
-		// Continue despite persistence error
+		return false, currentTerm, fmt.Errorf(
+			"failed to persist step-down state for term %d: %w",
+			rpcTerm,
+			err,
+		)
 	}
+
+	// Update to higher term and reset vote
+	sm.applyPersistentStateLocked(rpcTerm, unknownNodeID)
+	sm.setRoleAndLeaderLocked(types.RoleFollower, rpcLeader, rpcTerm)
 
 	sm.termChangeCount.Add(1)
 	if currentRole != types.RoleFollower {
@@ -663,7 +636,7 @@ func (sm *stateManager) CheckTermAndStepDown(
 	// Notify about leader change
 	sm.notifyLeaderChange(rpcLeader)
 
-	return true, currentTerm
+	return true, currentTerm, nil
 }
 
 // GrantVote attempts to grant a vote with improved validation and persistence
@@ -1110,22 +1083,21 @@ func (sm *stateManager) CompareAndUpdateTerm(
 		"to", newTerm,
 		"nodeID", sm.id)
 
-	// Update term and reset vote
-	sm.applyPersistentStateLocked(newTerm, unknownNodeID)
-	sm.termChangeCount.Add(1)
-	sm.metrics.ObserveTerm(newTerm)
-
-	// Persist the new term
+	// Persist the new term before mutating in-memory state so a failure never
+	// loses votedFor or leaves stale counters.
 	persistCtx, cancel := context.WithTimeout(ctx, persistOperationTimeout)
 	defer cancel()
 
 	if err := sm.persistState(persistCtx, newTerm, unknownNodeID); err != nil {
 		sm.logger.Errorw("Failed to persist new term",
 			"term", newTerm, "error", err, "nodeID", sm.id)
-		// Rollback
-		sm.applyPersistentStateLocked(currentTerm, sm.votedFor)
 		return false, currentTerm
 	}
+
+	// Update term and reset vote
+	sm.applyPersistentStateLocked(newTerm, unknownNodeID)
+	sm.termChangeCount.Add(1)
+	sm.metrics.ObserveTerm(newTerm)
 
 	return true, newTerm
 }
