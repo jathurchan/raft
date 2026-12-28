@@ -1190,6 +1190,104 @@ func TestProcessVoteReply(t *testing.T) {
 	})
 }
 
+func TestProcessVoteReply_StaleTermDoesNotCauseSplitBrain(t *testing.T) {
+	t.Run("DelayedGrantFromOlderTermPlusCurrentTermRejection", func(t *testing.T) {
+		em, stateMgr, _, _, _, _, _ := createTestElectionManager(t)
+		em.quorumSize = 2
+		stateMgr.currentTerm = 3
+		stateMgr.currentRole = types.RoleCandidate
+		em.electionState.Store(int32(ElectionStateVoting))
+		em.resetVoteTracking(3)
+		em.recordVote(em.id, true) // Self-vote: voteCount = 1
+
+		becameLeader := false
+		stateMgr.becomeLeaderFunc = func(context.Context) bool {
+			becameLeader = true
+			stateMgr.currentRole = types.RoleLeader
+			return true
+		}
+
+		// Delayed grant from term 2 must not pollute term 3's tally.
+		em.processVoteReply("node2", 2, 2, &types.RequestVoteReply{
+			Term:        2,
+			VoteGranted: true,
+		})
+		testutil.AssertEqual(
+			t,
+			1,
+			em.voteCount,
+			"Expected stale term-2 grant to be ignored during term-3 election",
+		)
+
+		// Subsequent term-3 rejection must never trigger becomeLeader.
+		em.processVoteReply("node2", 3, 3, &types.RequestVoteReply{
+			Term:        3,
+			VoteGranted: false,
+		})
+		testutil.AssertFalse(
+			t,
+			becameLeader,
+			"Expected node not to become leader after stale grant and current-term rejection",
+		)
+		testutil.AssertEqual(
+			t,
+			types.RoleCandidate,
+			stateMgr.currentRole,
+			"Expected role to remain candidate",
+		)
+	})
+
+	t.Run("DelayedGrantAfterSteppingDownToFollower", func(t *testing.T) {
+		em, stateMgr, _, _, _, _, _ := createTestElectionManager(t)
+		em.quorumSize = 2
+		stateMgr.currentTerm = 3
+		stateMgr.currentRole = types.RoleFollower
+		em.electionState.Store(int32(ElectionStateVoting))
+		em.resetVoteTracking(3)
+		em.recordVote(em.id, true) // Self-vote: voteCount = 1
+
+		em.processVoteReply("node2", 3, 3, &types.RequestVoteReply{
+			Term:        3,
+			VoteGranted: true,
+		})
+		testutil.AssertEqual(
+			t,
+			1,
+			em.voteCount,
+			"Expected vote reply to be ignored after stepping down to follower",
+		)
+		testutil.AssertEqual(
+			t,
+			types.RoleFollower,
+			stateMgr.currentRole,
+			"Expected role to remain follower",
+		)
+	})
+
+	t.Run("RecordVoteForTermRejectsMismatchedTermAndDeniedVote", func(t *testing.T) {
+		em, _, _, _, _, _, _ := createTestElectionManager(t)
+		em.quorumSize = 2
+		em.resetVoteTracking(3)
+
+		testutil.AssertFalse(
+			t,
+			em.recordVoteForTerm("node2", 2, true),
+			"Expected stale-term grant to be rejected by recordVoteForTerm",
+		)
+		testutil.AssertFalse(
+			t,
+			em.recordVoteForTerm("node2", 3, false),
+			"Expected denied vote to return false from recordVoteForTerm",
+		)
+		testutil.AssertEqual(
+			t,
+			0,
+			em.voteCount,
+			"Expected vote count to remain 0 after stale and denied votes",
+		)
+	})
+}
+
 func TestRecordElectionFailure(t *testing.T) {
 	em, _, _, _, _, _, _ := createTestElectionManager(t)
 
