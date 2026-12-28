@@ -2469,3 +2469,57 @@ func TestElectionManager_RunPreVote_HigherTermStepDownResetsElectionState(t *tes
 		"node must not be permanently livelocked after pre-vote step-down",
 	)
 }
+
+func TestElectionManager_HigherTermRepliesPassUnknownLeader(t *testing.T) {
+	t.Run("RunPreVote", func(t *testing.T) {
+		em, stateMgr, _, networkMgr, _, _, _ := createTestElectionManager(t)
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleFollower
+
+		leaderCh := make(chan types.NodeID, 1)
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
+			leaderCh <- rpcLeader
+			stateMgr.currentTerm = rpcTerm
+			return true, 2, nil
+		}
+
+		networkMgr.sendRequestVoteFunc = func(ctx context.Context, target types.NodeID, args *types.RequestVoteArgs) (*types.RequestVoteReply, error) {
+			return &types.RequestVoteReply{Term: 5, VoteGranted: false}, nil
+		}
+
+		ok := em.runPreVote(context.Background(), 2)
+		testutil.AssertFalse(t, ok)
+
+		select {
+		case got := <-leaderCh:
+			testutil.AssertEqual(t, unknownNodeID, got, "higher-term pre-vote reply must not set replying peer as leaderID")
+		case <-time.After(time.Second):
+			t.Fatal("expected CheckTermAndStepDown call")
+		}
+	})
+
+	t.Run("ProcessVoteReply", func(t *testing.T) {
+		em, stateMgr, _, _, _, _, _ := createTestElectionManager(t)
+		stateMgr.currentTerm = 2
+		stateMgr.currentRole = types.RoleCandidate
+		em.electionState.Store(int32(ElectionStateVoting))
+		em.resetVoteTracking(2)
+
+		leaderCh := make(chan types.NodeID, 1)
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term, error) {
+			leaderCh <- rpcLeader
+			stateMgr.currentTerm = rpcTerm
+			stateMgr.currentRole = types.RoleFollower
+			return true, 2, nil
+		}
+
+		em.processVoteReply("node2", 2, 2, &types.RequestVoteReply{Term: 5, VoteGranted: false})
+
+		select {
+		case got := <-leaderCh:
+			testutil.AssertEqual(t, unknownNodeID, got, "higher-term vote reply must not set replying peer as leaderID")
+		case <-time.After(time.Second):
+			t.Fatal("expected CheckTermAndStepDown call")
+		}
+	})
+}

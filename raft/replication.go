@@ -178,11 +178,13 @@ func validateReplicationManagerDeps(deps ReplicationManagerDeps) error {
 
 // peerReplicationLoop tracks a running replication loop for one peer.
 type peerReplicationLoop struct {
-	recheck bool // Set when new entries may have arrived while the loop was sending
+	term    types.Term // Leader term that owns this replication loop
+	recheck bool       // Set when new entries may have arrived while the loop was sending
 }
 
 // pendingProposal is a command waiting to be appended to the log.
 type pendingProposal struct {
+	ctx     context.Context
 	command []byte
 	done    chan proposalResult
 }
@@ -413,12 +415,19 @@ func (rm *replicationManager) Propose(
 	if rm.isShutdown.Load() {
 		return 0, 0, false, ErrShuttingDown
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, false, fmt.Errorf("%w: %w", ErrTimeout, err)
+	}
 
-	p := &pendingProposal{command: command, done: make(chan proposalResult, 1)}
+	p := &pendingProposal{ctx: ctx, command: command, done: make(chan proposalResult, 1)}
 
 	// The first caller to find no flush running appends on behalf of later arrivals,
 	// so concurrent proposals share one log write and fsync.
 	rm.proposeMu.Lock()
+	if rm.isShutdown.Load() {
+		rm.proposeMu.Unlock()
+		return 0, 0, false, ErrShuttingDown
+	}
 	rm.proposeQueue = append(rm.proposeQueue, p)
 	shouldFlush := !rm.proposeFlushing
 	rm.proposeFlushing = true
@@ -426,6 +435,12 @@ func (rm *replicationManager) Propose(
 
 	if shouldFlush {
 		rm.flushProposals()
+	}
+
+	select {
+	case result := <-p.done:
+		return result.index, result.term, result.isLeader, result.err
+	default:
 	}
 
 	select {
@@ -445,20 +460,40 @@ func (rm *replicationManager) flushProposals() {
 	rm.proposeQueue = rm.proposeQueue[batchSize:]
 	rm.proposeMu.Unlock()
 
-	entries, term, isLeader, err := rm.appendProposalBatch(batch)
-	if err == nil {
-		rm.replicateAppendedEntries(term)
+	liveBatch := make([]*pendingProposal, 0, len(batch))
+	for _, p := range batch {
+		if p.ctx != nil && p.ctx.Err() != nil {
+			p.done <- proposalResult{err: fmt.Errorf("%w: %w", ErrTimeout, p.ctx.Err())}
+			continue
+		}
+		liveBatch = append(liveBatch, p)
 	}
 
-	for i, p := range batch {
-		result := proposalResult{term: term, isLeader: isLeader, err: err}
+	if len(liveBatch) > 0 {
+		entries, term, isLeader, err := rm.appendProposalBatch(liveBatch)
 		if err == nil {
-			result.index = entries[i].Index
+			rm.replicateAppendedEntries(term)
 		}
-		p.done <- result
+
+		for i, p := range liveBatch {
+			result := proposalResult{term: term, isLeader: isLeader, err: err}
+			if err == nil {
+				result.index = entries[i].Index
+			}
+			p.done <- result
+		}
 	}
 
 	rm.proposeMu.Lock()
+	if rm.isShutdown.Load() {
+		for _, p := range rm.proposeQueue {
+			p.done <- proposalResult{err: ErrShuttingDown}
+		}
+		rm.proposeQueue = nil
+		rm.proposeFlushing = false
+		rm.proposeMu.Unlock()
+		return
+	}
 	more := len(rm.proposeQueue) > 0
 	if !more {
 		rm.proposeQueue = nil
@@ -478,6 +513,10 @@ func (rm *replicationManager) appendProposalBatch(
 	// Held across index assignment and append so that indexes stay unique.
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+
+	if rm.isShutdown.Load() {
+		return nil, 0, false, ErrShuttingDown
+	}
 
 	currentTerm, role, leaderID := rm.stateMgr.GetStateUnsafe()
 	if role != types.RoleLeader || leaderID != rm.id {
@@ -757,10 +796,24 @@ func (rm *replicationManager) sendSingleHeartbeatAndWait(
 		return false
 	}
 
+	if nextIndex < 1 {
+		nextIndex = 1
+	}
+	firstLogIndex := rm.logMgr.GetFirstIndex()
+	if firstLogIndex > 1 && nextIndex <= firstLogIndex {
+		nextIndex = firstLogIndex + 1
+	}
+
 	// Get previous log info
 	prevLogIndex, prevLogTerm, ok := rm.getPrevLogInfo(ctx, peerID, nextIndex, term)
 	if !ok {
-		return false
+		newFirst := rm.logMgr.GetFirstIndex()
+		if newFirst > 1 && newFirst >= nextIndex {
+			prevLogIndex, prevLogTerm, ok = rm.getPrevLogInfo(ctx, peerID, newFirst+1, term)
+		}
+		if !ok {
+			return false
+		}
 	}
 
 	// Build heartbeat (empty entries)
@@ -789,7 +842,7 @@ func (rm *replicationManager) sendSingleHeartbeatAndWait(
 				defaultTermFetchTimeout,
 			)
 			defer stepCancel()
-			if _, _, err := rm.stateMgr.CheckTermAndStepDown(stepCtx, reply.Term, peerID); err != nil {
+			if _, _, err := rm.stateMgr.CheckTermAndStepDown(stepCtx, reply.Term, unknownNodeID); err != nil {
 				rm.logger.Warnw("Failed to persist step-down on higher heartbeat reply term",
 					"peerID", peerID,
 					"replyTerm", reply.Term,
@@ -1205,12 +1258,18 @@ func (rm *replicationManager) replicateToAllPeers(term types.Term, isHeartbeat b
 // a call made while one is running asks it to check for new entries.
 func (rm *replicationManager) replicateEntriesToPeer(peerID types.NodeID, term types.Term) {
 	rm.replicationLoopsMu.Lock()
-	if loop, running := rm.replicationLoops[peerID]; running {
-		loop.recheck = true
-		rm.replicationLoopsMu.Unlock()
-		return
+	if existing, running := rm.replicationLoops[peerID]; running {
+		if existing.term == term {
+			existing.recheck = true
+			rm.replicationLoopsMu.Unlock()
+			return
+		}
+		if existing.term > term {
+			rm.replicationLoopsMu.Unlock()
+			return
+		}
 	}
-	loop := &peerReplicationLoop{}
+	loop := &peerReplicationLoop{term: term}
 	rm.replicationLoops[peerID] = loop
 	rm.replicationLoopsMu.Unlock()
 
@@ -1227,11 +1286,14 @@ func (rm *replicationManager) replicateEntriesToPeer(peerID types.NodeID, term t
 		currentTerm, role, _ := rm.stateMgr.GetState()
 
 		rm.replicationLoopsMu.Lock()
-		keepGoing := (loop.recheck || nextAfter != nextBefore) &&
+		isCurrentLoop := rm.replicationLoops[peerID] == loop
+		keepGoing := isCurrentLoop && (loop.recheck || nextAfter != nextBefore) &&
 			!rm.isShutdown.Load() && role == types.RoleLeader && currentTerm == term
 		loop.recheck = false
 		if !keepGoing {
-			delete(rm.replicationLoops, peerID)
+			if isCurrentLoop {
+				delete(rm.replicationLoops, peerID)
+			}
 			rm.replicationLoopsMu.Unlock()
 			return
 		}
@@ -1623,7 +1685,7 @@ func (rm *replicationManager) handleAppendReply(
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTermFetchTimeout)
 			defer cancel()
-			if _, _, err := rm.stateMgr.CheckTermAndStepDown(ctx, reply.Term, peerID); err != nil {
+			if _, _, err := rm.stateMgr.CheckTermAndStepDown(ctx, reply.Term, unknownNodeID); err != nil {
 				rm.logger.Warnw("Failed to persist step-down on higher AppendEntries reply term",
 					"peerID", peerID,
 					"replyTerm", reply.Term,
@@ -1702,8 +1764,18 @@ func (rm *replicationManager) handleAppendReply(
 			peerState.LastActive = rm.clock.Now()
 			peerState.IsActive = true
 
-			// Handle log inconsistency using conflict information
-			rm.handleLogInconsistency(peerState, peerID, reply)
+			isStale := (peerState.MatchIndex > 0 && args.PrevLogIndex <= peerState.MatchIndex) ||
+				(args.PrevLogIndex+1 != peerState.NextIndex)
+			if isStale {
+				rm.logger.Debugw("Ignoring stale AppendEntries rejection",
+					"peerID", peerID,
+					"prevLogIndex", args.PrevLogIndex,
+					"currentNextIndex", peerState.NextIndex,
+					"currentMatchIndex", peerState.MatchIndex)
+			} else {
+				// Handle log inconsistency using conflict information
+				rm.handleLogInconsistency(peerState, peerID, reply)
+			}
 
 			// Record metrics
 			if isHeartbeat {
@@ -1771,6 +1843,11 @@ func (rm *replicationManager) handleLogInconsistency(
 			"peerID", peerID,
 			"oldNextIndex", oldNextIndex,
 			"newNextIndex", peerState.NextIndex)
+	}
+
+	minNextIndex := max(types.Index(1), peerState.MatchIndex+1)
+	if peerState.NextIndex < minNextIndex {
+		peerState.NextIndex = minNextIndex
 	}
 
 	rm.logger.Debugw("Adjusted peer state for log inconsistency",
@@ -2184,6 +2261,20 @@ func (rm *replicationManager) Stop() {
 	rm.stopOnce.Do(func() {
 		rm.logger.Infow("Stopping replication manager", "nodeID", rm.id)
 
+		// Mark as shutdown before draining queued proposals and waiting for loops.
+		if !rm.isShutdown.Load() {
+			rm.logger.Debugw("Setting shutdown flag", "nodeID", rm.id)
+			rm.isShutdown.Store(true)
+		}
+
+		// Drain any queued proposals so blocked callers wake up promptly.
+		rm.proposeMu.Lock()
+		for _, p := range rm.proposeQueue {
+			p.done <- proposalResult{err: ErrShuttingDown}
+		}
+		rm.proposeQueue = nil
+		rm.proposeMu.Unlock()
+
 		// Signal shutdown to background goroutines
 		close(rm.stopCh)
 
@@ -2193,12 +2284,6 @@ func (rm *replicationManager) Stop() {
 		// Clean up state under lock
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
-
-		// Mark as shutdown if not already done
-		if !rm.isShutdown.Load() {
-			rm.logger.Debugw("Setting shutdown flag", "nodeID", rm.id)
-			rm.isShutdown.Store(true)
-		}
 
 		// Clear peer states
 		if len(rm.peerStates) > 0 {
