@@ -763,12 +763,11 @@ func testKillLeaderRepeatedly(h *harness) {
 	var times []string
 	for range 6 {
 		h.killPod(leader)
-		next, nextTerm, took := h.waitNewLeader(term, allNodes())
+		_, _, took := h.waitNewLeader(term, allNodes())
 		times = append(times, took.Round(100*time.Millisecond).String())
 		h.waitServing()
 		h.waitCaughtUp(leader)
 		sleep(5 * time.Second)
-		leader, term = next, nextTerm
 		leader, term = h.waitLeader()
 	}
 	h.m("time to new leader per kill", strings.Join(times, ", "))

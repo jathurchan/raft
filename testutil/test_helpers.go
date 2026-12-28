@@ -136,7 +136,7 @@ func isNil(value interface{}) bool {
 	// which are not equal to `nil` itself but are still nil pointers/interfaces.
 	rv := reflect.ValueOf(value)
 	switch rv.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return rv.IsNil()
 	default:
 		// For other types (like struct, int, string), they cannot be "nil" in the same way.
@@ -175,7 +175,7 @@ func AssertNotNil(t testing.TB, object any, msgAndArgs ...any) {
 	}
 
 	v := reflect.ValueOf(object)
-	if v.Kind() == reflect.Ptr && v.IsNil() {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
 		t.Errorf("Expected not nil but got nil pointer\n%s", FormatMsgAndArgs(msgAndArgs...))
 	}
 }
@@ -207,7 +207,7 @@ func RequireNotNil(t testing.TB, object any, msgAndArgs ...any) {
 	}
 
 	v := reflect.ValueOf(object)
-	if v.Kind() == reflect.Ptr && v.IsNil() {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
 		t.Fatalf("Required not nil but got nil pointer\n%s", FormatMsgAndArgs(msgAndArgs...))
 	}
 }

@@ -124,7 +124,7 @@ func validateReplicationManagerDeps(deps ReplicationManagerDeps) error {
 	checkPtr := func(ptr any, fieldName string) error {
 		v := reflect.ValueOf(ptr)
 		switch v.Kind() {
-		case reflect.Chan, reflect.Func, reflect.Map, reflect.Ptr, reflect.Interface, reflect.Slice:
+		case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Interface, reflect.Slice:
 			if v.IsNil() {
 				return fmt.Errorf("ReplicationManagerDeps: %s is required", fieldName)
 			}
