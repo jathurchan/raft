@@ -1022,8 +1022,7 @@ func TestRaftLog_LogManager_IsConsistentWithStorage(t *testing.T) {
 		lm, _, metrics := setupLogManager(t)
 		ctx := context.Background()
 
-		lm.lastIndex.Store(0)
-		lm.lastTerm.Store(99)
+		lm.storeLastState(0, 99)
 
 		consistent, err := lm.IsConsistentWithStorage(ctx)
 		if err == nil || consistent {
@@ -1044,7 +1043,7 @@ func TestRaftLog_LogManager_IsConsistentWithStorage(t *testing.T) {
 		ctx := context.Background()
 
 		_ = lm.AppendEntries(ctx, prepareTestEntries(1, 3, 1)) // real lastIndex = 3
-		lm.lastIndex.Store(10)                                 // corrupt in-memory index
+		lm.storeLastState(10, lm.loadLastState().term) // corrupt in-memory index
 
 		consistent, err := lm.IsConsistentWithStorage(ctx)
 		if err == nil || consistent {
@@ -1063,8 +1062,7 @@ func TestRaftLog_LogManager_IsConsistentWithStorage(t *testing.T) {
 		entries := prepareTestEntries(1, 3, 1)
 		_ = lm.AppendEntries(ctx, entries)
 
-		lm.lastIndex.Store(uint64(entries[len(entries)-1].Index)) // correct index
-		lm.lastTerm.Store(99)                                     // incorrect term
+		lm.storeLastState(entries[len(entries)-1].Index, 99) // correct index, incorrect term
 
 		consistent, err := lm.IsConsistentWithStorage(ctx)
 		if err == nil || consistent {
@@ -1098,8 +1096,7 @@ func TestRaftLog_LogManager_IsConsistentWithStorage(t *testing.T) {
 
 		last := entries[len(entries)-1]
 
-		lm.lastIndex.Store(uint64(last.Index))
-		lm.lastTerm.Store(uint64(last.Term))
+		lm.storeLastState(last.Index, last.Term)
 
 		consistent, err := lm.IsConsistentWithStorage(ctx)
 		if err != nil {
@@ -1135,8 +1132,7 @@ func TestRaftLog_LogManager_RebuildInMemoryState(t *testing.T) {
 			t.Fatalf("AppendEntries failed: %v", err)
 		}
 
-		lm.lastIndex.Store(10)
-		lm.lastTerm.Store(99)
+		lm.storeLastState(10, 99)
 
 		err := lm.RebuildInMemoryState(ctx)
 		if err != nil {
@@ -1864,4 +1860,41 @@ func TestLogManager_InstallSnapshotBoundary(t *testing.T) {
 
 		testutil.AssertErrorIs(t, lm.InstallSnapshotBoundary(context.Background(), meta), ErrShuttingDown)
 	})
+}
+
+func TestRaftLog_LogManager_TryGetCachedTermUnlocked_NoTornReads(t *testing.T) {
+	lm, _, _ := setupLogManager(t)
+	lm.updateCachedStateLocked(3, 3)
+
+	done := make(chan struct{})
+	var tornCount atomic.Int64
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for i := range 200000 {
+			if i%2 == 0 {
+				lm.updateCachedStateLocked(4, 5)
+			} else {
+				lm.updateCachedStateLocked(3, 3)
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			wg.Wait()
+			if got := tornCount.Load(); got > 0 {
+				t.Fatalf("observed %d torn (lastIndex=3, lastTerm!=3) cached term reads", got)
+			}
+			return
+		default:
+			if term, ok := lm.tryGetCachedTermUnlocked(3); ok && term != 3 {
+				tornCount.Add(1)
+			}
+		}
+	}
 }

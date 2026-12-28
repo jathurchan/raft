@@ -1355,7 +1355,9 @@ func (rm *replicationManager) getPrevLogInfo(
 	defer cancel()
 
 	var err error
+	rm.mu.RLock()
 	prevLogTerm, err = rm.logMgr.GetTermUnsafe(termCtx, prevLogIndex)
+	rm.mu.RUnlock()
 	if err != nil {
 		rm.logger.Warnw("Failed to get previous log term",
 			"peerID", peerID,
@@ -1936,7 +1938,9 @@ func (rm *replicationManager) isEntryFromCurrentTerm(
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTermFetchTimeout)
 	defer cancel()
 
+	rm.mu.RLock()
 	entryTerm, err := rm.logMgr.GetTermUnsafe(ctx, index)
+	rm.mu.RUnlock()
 	if err != nil {
 		return false, fmt.Errorf("failed to get term for index %d: %w", index, err)
 	}
