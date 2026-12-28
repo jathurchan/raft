@@ -1274,11 +1274,13 @@ func (rm *replicationManager) replicateToPeerInternal(
 	if err != nil {
 		rm.handleAppendError(peerID, term, err, isHeartbeat, rpcLatency)
 	} else {
-		rm.handleAppendReply(peerID, term, args, reply, isHeartbeat, rpcLatency)
+		accepted := rm.handleAppendReply(peerID, term, args, reply, isHeartbeat, rpcLatency)
 
-		if isHeartbeat && reply.Term == term {
+		if accepted && isHeartbeat && reply.Term == term {
 			rm.mu.Lock()
-			rm.recordLeaseAck(peerID, startTime)
+			if currentTerm, role, _ := rm.stateMgr.GetStateUnsafe(); role == types.RoleLeader && currentTerm == term {
+				rm.recordLeaseAck(peerID, startTime)
+			}
 			rm.mu.Unlock()
 		}
 	}
@@ -1535,7 +1537,8 @@ func isConnectionFailure(err error) bool {
 		status.Code(err) != codes.Internal
 }
 
-// handleAppendReply processes successful AppendEntries replies
+// handleAppendReply processes AppendEntries replies and reports whether the reply
+// was accepted for the active leader term.
 func (rm *replicationManager) handleAppendReply(
 	peerID types.NodeID,
 	term types.Term,
@@ -1543,7 +1546,7 @@ func (rm *replicationManager) handleAppendReply(
 	reply *types.AppendEntriesReply,
 	isHeartbeat bool,
 	rpcLatency time.Duration,
-) {
+) bool {
 	rm.logger.Debugw("Received AppendEntries reply",
 		"peerID", peerID,
 		"term", term,
@@ -1552,10 +1555,15 @@ func (rm *replicationManager) handleAppendReply(
 		"isHeartbeat", isHeartbeat,
 		"latency", rpcLatency)
 
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	currentTerm, role, _ := rm.stateMgr.GetStateUnsafe()
+
 	// Check for higher term
-	if reply.Term > term {
+	if reply.Term > currentTerm {
 		rm.logger.Infow("Detected higher term in AppendEntries reply, stepping down",
-			"currentTerm", term,
+			"currentTerm", currentTerm,
 			"replyTerm", reply.Term,
 			"peerID", peerID)
 
@@ -1564,13 +1572,21 @@ func (rm *replicationManager) handleAppendReply(
 			defer cancel()
 			rm.stateMgr.CheckTermAndStepDown(ctx, reply.Term, peerID)
 		}()
-		return
+		return false
+	}
+
+	// Discard stale replies if leadership changed or term moved on.
+	if role != types.RoleLeader || currentTerm != term {
+		rm.logger.Debugw("Discarding stale AppendEntries reply",
+			"peerID", peerID,
+			"rpcTerm", term,
+			"currentTerm", currentTerm,
+			"role", role)
+		return false
 	}
 
 	// Handle the reply based on success
 	if reply.Success {
-		rm.mu.Lock()
-
 		if peerState, exists := rm.peerStates[peerID]; exists {
 			// Reset failure counter on any successful reply
 			peerState.ConsecutiveFailures = 0
@@ -1613,7 +1629,6 @@ func (rm *replicationManager) handleAppendReply(
 				rm.metrics.ObservePeerReplication(peerID, true, ReplicationResultSuccess)
 			}
 		}
-		rm.mu.Unlock()
 	} else {
 		rm.logger.Warnw("AppendEntries rejected by peer",
 			"peerID", peerID,
@@ -1624,7 +1639,6 @@ func (rm *replicationManager) handleAppendReply(
 			"conflictTerm", reply.ConflictTerm,
 			"matchIndexHint", reply.MatchIndex)
 
-		rm.mu.Lock()
 		if peerState, exists := rm.peerStates[peerID]; exists {
 			peerState.ConsecutiveFailures = 0
 			peerState.LastActive = rm.clock.Now()
@@ -1640,8 +1654,9 @@ func (rm *replicationManager) handleAppendReply(
 				rm.metrics.ObservePeerReplication(peerID, false, ReplicationResultLogMismatch)
 			}
 		}
-		rm.mu.Unlock()
 	}
+
+	return true
 }
 
 // handleLogInconsistency adjusts peer's nextIndex based on conflict information

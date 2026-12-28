@@ -2869,3 +2869,217 @@ func TestReplicationManager_handleLogInconsistency(t *testing.T) {
 		)
 	})
 }
+
+func TestReplicationManager_StaleAppendReplyIgnored(t *testing.T) {
+	t.Run("StaleTermSuccessReplyDoesNotAdvanceMatchIndexOrCommit", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		// Expand to a 5-node cluster (quorum = 3): node1=A, node2=B, node3=C, node4=D, node5=E.
+		rm.mu.Lock()
+		rm.peers["node4"] = PeerConfig{ID: "node4", Address: "localhost:8004"}
+		rm.peers["node5"] = PeerConfig{ID: "node5", Address: "localhost:8005"}
+		rm.quorumSize = 3
+		rm.mu.Unlock()
+
+		// Term-4 leader A has [1:T1, 2:T3, 3:T4] after term-3 replaced [2:T2, 3:T2].
+		logMgr.AddEntry(1, 1, []byte("e1"))
+		logMgr.AddEntry(2, 3, []byte("e2"))
+		logMgr.AddEntry(3, 4, []byte("e3"))
+		logMgr.SetState(1, 3, 4)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = "node1"
+		stateMgr.commitIndex = 0
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		rm.InitializeLeaderState()
+		// Only node4 (D) replicated [2:T3, 3:T4]; only 2/5 nodes hold 3:T4.
+		rm.peerStates["node4"].MatchIndex = 3
+		rm.peerStates["node4"].NextIndex = 4
+		rm.mu.Unlock()
+
+		// Delayed term-2 success reply from node2 (B), which still holds [2:T2, 3:T2].
+		staleArgs := &types.AppendEntriesArgs{
+			Term:         2,
+			LeaderID:     "node1",
+			PrevLogIndex: 1,
+			PrevLogTerm:  1,
+			Entries: []types.LogEntry{
+				{Index: 2, Term: 2},
+				{Index: 3, Term: 2},
+			},
+		}
+		rm.handleAppendReply("node2", 2, staleArgs, &types.AppendEntriesReply{
+			Term:    2,
+			Success: true,
+		}, false, time.Millisecond)
+
+		rm.MaybeAdvanceCommitIndex()
+
+		rm.mu.RLock()
+		matchIndex := rm.peerStates["node2"].MatchIndex
+		nextIndex := rm.peerStates["node2"].NextIndex
+		rm.mu.RUnlock()
+
+		testutil.AssertEqual(t, types.Index(0), matchIndex, "expected stale term-2 reply not to advance node2 MatchIndex")
+		testutil.AssertEqual(t, types.Index(4), nextIndex, "expected node2 NextIndex to remain unchanged")
+		testutil.AssertEqual(t, types.Index(0), stateMgr.GetCommitIndex(), "expected entry 3:T4 not to commit with only 2/5 replicas")
+	})
+
+	t.Run("StaleTermRejectionDoesNotCorruptPeerIndices", func(t *testing.T) {
+		rm, logMgr, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		logMgr.AddEntry(1, 1, []byte("e1"))
+		logMgr.AddEntry(2, 3, []byte("e2"))
+		logMgr.AddEntry(3, 4, []byte("e3"))
+		logMgr.SetState(1, 3, 4)
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = "node1"
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		rm.peerStates["node2"].NextIndex = 4
+		rm.peerStates["node2"].MatchIndex = 2
+		rm.mu.Unlock()
+
+		rm.handleAppendReply(
+			"node2",
+			2,
+			&types.AppendEntriesArgs{Term: 2, PrevLogIndex: 3, PrevLogTerm: 2},
+			&types.AppendEntriesReply{
+				Term:          2,
+				Success:       false,
+				ConflictIndex: 1,
+				ConflictTerm:  1,
+				MatchIndex:    3,
+			},
+			false,
+			time.Millisecond,
+		)
+
+		rm.mu.RLock()
+		nextIndex := rm.peerStates["node2"].NextIndex
+		matchIndex := rm.peerStates["node2"].MatchIndex
+		rm.mu.RUnlock()
+
+		testutil.AssertEqual(t, types.Index(4), nextIndex, "expected stale rejection not to change NextIndex")
+		testutil.AssertEqual(t, types.Index(2), matchIndex, "expected stale rejection not to change MatchIndex")
+	})
+
+	t.Run("SameTermReplyIgnoredAfterSteppingDownToFollower", func(t *testing.T) {
+		rm, _, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleFollower
+		stateMgr.leaderID = "node3"
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		rm.peerStates["node2"].MatchIndex = 0
+		rm.peerStates["node2"].NextIndex = 4
+		rm.mu.Unlock()
+
+		rm.handleAppendReply(
+			"node2",
+			4,
+			&types.AppendEntriesArgs{Term: 4, Entries: []types.LogEntry{{Index: 3, Term: 4}}},
+			&types.AppendEntriesReply{Term: 4, Success: true},
+			false,
+			time.Millisecond,
+		)
+
+		rm.mu.RLock()
+		matchIndex := rm.peerStates["node2"].MatchIndex
+		nextIndex := rm.peerStates["node2"].NextIndex
+		rm.mu.RUnlock()
+
+		testutil.AssertEqual(t, types.Index(0), matchIndex, "expected reply after step-down not to change MatchIndex")
+		testutil.AssertEqual(t, types.Index(4), nextIndex, "expected reply after step-down not to change NextIndex")
+	})
+
+	t.Run("StaleTermHeartbeatDoesNotExtendLeaderLease", func(t *testing.T) {
+		rm, _, stateMgr, networkMgr, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = "node1"
+		stateMgr.mu.Unlock()
+
+		rm.mu.Lock()
+		rm.InitializeLeaderState()
+		rm.mu.Unlock()
+
+		networkMgr.setSendAppendEntriesFunc(func(ctx context.Context, target types.NodeID, args *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+			return &types.AppendEntriesReply{Term: 2, Success: true}, nil
+		})
+
+		rm.replicateToPeerInternal(context.Background(), "node2", 2, 0, true)
+
+		testutil.AssertFalse(t, rm.HasValidLease(context.Background()), "expected stale term-2 heartbeat not to grant a valid lease")
+
+		rm.mu.RLock()
+		ackCount := len(rm.leaseAcks)
+		rm.mu.RUnlock()
+		testutil.AssertEqual(t, 0, ackCount, "expected stale term-2 heartbeat not to record a lease ack")
+	})
+
+	t.Run("HigherTermCheckComparesAgainstCurrentTerm", func(t *testing.T) {
+		rm, _, stateMgr, _, _, _ := setupTestReplicationManager(t)
+		defer rm.Stop()
+
+		stateMgr.mu.Lock()
+		stateMgr.currentTerm = 4
+		stateMgr.currentRole = types.RoleLeader
+		stateMgr.leaderID = "node1"
+		stateMgr.mu.Unlock()
+
+		stepDownCh := make(chan types.Term, 2)
+		stateMgr.checkTermAndStepDownFunc = func(ctx context.Context, rpcTerm types.Term, rpcLeader types.NodeID) (bool, types.Term) {
+			stepDownCh <- rpcTerm
+			return true, 4
+		}
+
+		// Stale reply with reply.Term (3) > rpcTerm (2) but < currentTerm (4) must not trigger step-down.
+		rm.handleAppendReply(
+			"node2",
+			2,
+			&types.AppendEntriesArgs{Term: 2},
+			&types.AppendEntriesReply{Term: 3, Success: false},
+			false,
+			time.Millisecond,
+		)
+		select {
+		case got := <-stepDownCh:
+			t.Fatalf("unexpected step-down for reply term %d < currentTerm 4", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Reply with reply.Term (5) > currentTerm (4) must trigger step-down.
+		rm.handleAppendReply(
+			"node2",
+			2,
+			&types.AppendEntriesArgs{Term: 2},
+			&types.AppendEntriesReply{Term: 5, Success: false},
+			false,
+			time.Millisecond,
+		)
+		select {
+		case got := <-stepDownCh:
+			testutil.AssertEqual(t, types.Term(5), got)
+		case <-time.After(time.Second):
+			t.Fatal("expected step-down for reply term 5 > currentTerm 4")
+		}
+	})
+}
