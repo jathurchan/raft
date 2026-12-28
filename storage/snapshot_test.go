@@ -407,7 +407,7 @@ func TestSnapshotReaderSuccess(t *testing.T) {
 	err = fs.WriteFile(dataPath, snapshotData, 0644)
 	testutil.AssertNoError(t, err)
 
-	reader := newSnapshotReader(fs, serializer, log, dir)
+	reader := newSnapshotReader(fs, serializer, log, dir, false, 0)
 
 	readMeta, readData, err := reader.Read(context.Background())
 	testutil.AssertNoError(t, err)
@@ -698,7 +698,7 @@ func TestSnapshotReaderErrors(t *testing.T) {
 			return fs.defaultStat(name)
 		}
 
-		reader := newSnapshotReader(fs, baseSerializer, log, dir)
+		reader := newSnapshotReader(fs, baseSerializer, log, dir, false, 0)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
@@ -744,7 +744,7 @@ func TestHooksAndLifecycle(t *testing.T) {
 		testutil.AssertEqual(t, "metadataCommitted", hooksSequence[1])
 	}
 
-	reader := newSnapshotReader(fs, serializer, log, dir)
+	reader := newSnapshotReader(fs, serializer, log, dir, false, 0)
 
 	readMeta, readData, err := reader.Read(context.Background())
 	testutil.AssertNoError(t, err)
@@ -789,7 +789,7 @@ func TestSnapshotConcurrentOperations(t *testing.T) {
 		err := writer.Write(context.Background(), newMeta, newData)
 		testutil.AssertNoError(t, err, "Writer failed")
 
-		reader := newSnapshotReader(fs, serializer, log, dir)
+		reader := newSnapshotReader(fs, serializer, log, dir, false, 0)
 		readMeta, readData, err := reader.Read(context.Background())
 		testutil.AssertNoError(t, err, "Reader failed")
 
@@ -806,7 +806,7 @@ func TestSnapshotConcurrentOperations(t *testing.T) {
 		for range numReaders {
 			go func() {
 				defer wg.Done()
-				reader := newSnapshotReader(fs, serializer, log, dir)
+				reader := newSnapshotReader(fs, serializer, log, dir, false, 0)
 				_, _, err := reader.Read(context.Background())
 				if err != nil {
 					errCh <- err
@@ -1234,7 +1234,7 @@ func TestSnapshotReader_DetectsMetadataDataMismatchOrBitRot(t *testing.T) {
 		testutil.RequireNoError(t, err)
 		testutil.RequireNoError(t, fs.WriteFile(fs.Path(dir, snapshotMetaFilename), wrongMetaBytes, ownRWOthR))
 
-		reader := newSnapshotReader(fs, ser, log, dir)
+		reader := newSnapshotReader(fs, ser, log, dir, false, 0)
 		_, _, err = reader.Read(ctx)
 		testutil.AssertErrorIs(t, err, ErrCorruptedSnapshot)
 	})
@@ -1251,7 +1251,7 @@ func TestSnapshotReader_DetectsMetadataDataMismatchOrBitRot(t *testing.T) {
 		raw[len(raw)-1] ^= 0xFF
 		testutil.RequireNoError(t, fs.WriteFile(dataPath, raw, ownRWOthR))
 
-		reader := newSnapshotReader(fs, ser, log, dir)
+		reader := newSnapshotReader(fs, ser, log, dir, false, 0)
 		_, _, err = reader.Read(ctx)
 		testutil.AssertErrorIs(t, err, ErrCorruptedSnapshot)
 	})

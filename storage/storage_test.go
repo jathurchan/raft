@@ -256,7 +256,7 @@ func TestInitialize(t *testing.T) {
 		testutil.AssertTrue(t, deps.recoverySvc.performRecoveryCalled)
 		testutil.AssertTrue(t, deps.recoverySvc.createMarkerCalled)
 		testutil.AssertTrue(t, deps.recoverySvc.cleanupTempFilesCalled)
-		testutil.AssertTrue(t, deps.recoverySvc.removeMarkerCalled)
+		testutil.AssertFalse(t, deps.recoverySvc.removeMarkerCalled)
 		checkStorage(t, s, 1, 1, storageStatusReady)
 	})
 
@@ -3120,4 +3120,103 @@ func TestGetLogEntries_PartiallyCompactedRangeReturnsIndexOutOfRange(t *testing.
 
 	_, err := st.GetLogEntries(ctx, 3, 8)
 	testutil.AssertErrorIs(t, err, ErrIndexOutOfRange)
+}
+
+func TestDefaultFileStorageDeps_ForwardsRecoveryMode(t *testing.T) {
+	for _, mode := range []recoveryMode{conservativeMode, normalMode, aggressiveMode} {
+		opts := DefaultFileStorageOptions()
+		opts.RecoveryMode = mode
+
+		deps, err := DefaultFileStorageDeps(StorageConfig{Dir: t.TempDir()}, opts, logger.NewNoOpLogger())
+		testutil.RequireNoError(t, err)
+
+		rs, ok := deps.RecoveryService.(*defaultRecoveryService)
+		if !ok {
+			t.Fatalf("expected *defaultRecoveryService, got %T", deps.RecoveryService)
+		}
+		testutil.AssertEqual(t, mode, rs.mode, "DefaultFileStorageDeps must forward options.RecoveryMode")
+	}
+}
+
+func TestFileStorage_RecoveryMarkerPersistsUntilCleanClose(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, recoveryMarkerFilename)
+
+	opts := DefaultFileStorageOptions()
+	st, err := NewFileStorageWithOptions(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 3)))
+
+	// While open (or after a crash without Close), recovery.marker must remain on disk.
+	_, statErr := os.Stat(markerPath)
+	testutil.AssertNoError(t, statErr, "recovery.marker must stay on disk while storage is open")
+
+	// Clean Close removes recovery.marker.
+	testutil.RequireNoError(t, st.Close())
+	_, statErr = os.Stat(markerPath)
+	testutil.AssertTrue(t, os.IsNotExist(statErr), "recovery.marker must be removed on clean Close")
+}
+
+func TestFileStorage_WiresChunkedOptionsIntoSnapshotReader(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableChunkedIO = true
+	opts.ChunkSize = 16
+
+	st, err := NewFileStorageWithOptions(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	fs := st.(*FileStorage)
+	sr, ok := fs.snapshotReader.(*defaultSnapshotReader)
+	if !ok {
+		t.Fatalf("expected *defaultSnapshotReader, got %T", fs.snapshotReader)
+	}
+	testutil.AssertTrue(t, sr.enableChunkedIO, "snapshotReader must receive EnableChunkedIO option")
+	testutil.AssertEqual(t, 16, sr.chunkSize, "snapshotReader must receive ChunkSize option")
+
+	payload := []byte(strings.Repeat("chunked-snapshot-data-", 10))
+	meta := types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 2}
+	testutil.RequireNoError(t, st.SaveSnapshot(ctx, meta, payload))
+
+	gotMeta, gotData, err := st.LoadSnapshot(ctx)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, meta, gotMeta)
+	testutil.AssertEqual(t, payload, gotData)
+
+	// ChunkSize <= 0 must not hang.
+	dir2 := t.TempDir()
+	opts2 := DefaultFileStorageOptions()
+	opts2.Features.EnableChunkedIO = true
+	opts2.ChunkSize = 0
+	st2, err := NewFileStorageWithOptions(StorageConfig{Dir: dir2}, opts2, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+	defer func() { _ = st2.Close() }()
+	testutil.RequireNoError(t, st2.SaveSnapshot(ctx, meta, payload))
+	_, gotData2, err := st2.LoadSnapshot(ctx)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, payload, gotData2)
+}
+
+func TestFileStorage_WALBitFlipDetectedAndTruncatedOnReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	st := newDiskStorage(t, dir)
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 3)))
+	testutil.RequireNoError(t, st.Close())
+
+	// Flip a byte inside the last entry's payload.
+	logPath := filepath.Join(dir, logFilename)
+	raw, err := os.ReadFile(logPath)
+	testutil.RequireNoError(t, err)
+	raw[len(raw)-6] ^= 0xFF
+	testutil.RequireNoError(t, os.WriteFile(logPath, raw, ownRWOthR))
+
+	st2 := newDiskStorage(t, dir)
+	defer func() { _ = st2.Close() }()
+
+	testutil.AssertEqual(t, types.Index(2), st2.LastLogIndex(), "corrupted trailing entry must be detected via CRC and truncated on reopen")
 }

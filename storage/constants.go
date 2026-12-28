@@ -27,6 +27,13 @@ const (
 	// lengthPrefixSize is the size of length prefixes in bytes.
 	lengthPrefixSize = 4
 
+	// walCRCFlag is set in bit 31 of the 4-byte WAL entry length prefix to indicate
+	// a trailing 4-byte IEEE CRC32 checksum covering [lengthPrefix | payload].
+	walCRCFlag = uint32(1 << 31)
+
+	// walCRCSize is the size of the trailing IEEE CRC32 checksum in bytes.
+	walCRCSize = 4
+
 	// indexSize is the size of index field in binary format.
 	indexSize = 8
 
@@ -52,8 +59,8 @@ const (
 	// Used for crash recovery to detect incomplete snapshots.
 	snapshotMarkerFilename = "snapshot.marker"
 
-	// recoveryMarkerFilename signals that the storage system is in an incomplete or recovering state.
-	// Created during startup and removed after successful initialization.
+	// recoveryMarkerFilename signals that the storage system is open or crashed uncleanly.
+	// Created during initialization and removed only on clean Close().
 	recoveryMarkerFilename = "recovery.marker"
 
 	// metadataFilename stores log metadata such as the first and last persisted log index.

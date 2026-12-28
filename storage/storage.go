@@ -141,7 +141,7 @@ func DefaultFileStorageDeps(
 		serializer,
 		logger,
 		cfg.Dir,
-		normalMode,
+		options.RecoveryMode,
 		indexService,
 		metadataService,
 		systemInfo,
@@ -233,7 +233,14 @@ func newFileStorageWithDeps(
 		options.ChunkSize,
 	)
 
-	s.snapshotReader = newSnapshotReader(deps.FileSystem, deps.Serializer, logger, cfg.Dir)
+	s.snapshotReader = newSnapshotReader(
+		deps.FileSystem,
+		deps.Serializer,
+		logger,
+		cfg.Dir,
+		options.Features.EnableChunkedIO,
+		options.ChunkSize,
+	)
 
 	s.status.Store(storageStatusInitializing)
 	s.logger.Infow("Initializing storage", "dir", cfg.Dir)
@@ -271,18 +278,6 @@ func (s *FileStorage) initialize() error {
 
 	if err := s.initStateAndMetadata(); err != nil {
 		return err
-	}
-
-	if err := s.recoverySvc.RemoveRecoveryMarker(); err != nil {
-		underlyingErr := errors.Unwrap(err)
-		if underlyingErr == nil {
-			underlyingErr = err
-		}
-		if !s.fileSystem.IsNotExist(underlyingErr) {
-			s.logger.Errorw("Failed to remove recovery marker during close", "error", err)
-		} else {
-			s.logger.Debugw("Recovery marker not found during close (normal after successful init)", "error", err)
-		}
 	}
 
 	if s.options.Features.EnableMetrics {
@@ -854,7 +849,7 @@ func (s *FileStorage) getEntriesViaScan(
 		return nil, fmt.Errorf("scan range failed: %w", err)
 	}
 
-	estimatedSize := int64(len(entries)) * int64(lengthPrefixSize+maxEntrySizeBytes)
+	estimatedSize := int64(len(entries)) * int64(lengthPrefixSize+maxEntrySizeBytes+walCRCSize)
 	if s.options.Features.EnableMetrics {
 		s.trackMetrics(len(entries), estimatedSize)
 	}
@@ -1553,7 +1548,7 @@ func (s *FileStorage) Close() error {
 			s.logger.Errorw("Failed to remove recovery marker during close", "error", err)
 			closeErr = fmt.Errorf("%w: failed to remove recovery marker: %w", ErrStorageIO, err)
 		} else {
-			s.logger.Debugw("Recovery marker not found during close (normal after successful init)", "error", err)
+			s.logger.Debugw("Recovery marker already absent during close", "error", err)
 		}
 	}
 
