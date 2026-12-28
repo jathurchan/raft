@@ -1839,7 +1839,7 @@ func (lm *logManager) RestoreFromSnapshot(ctx context.Context, meta types.Snapsh
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
-	return lm.restoreFromSnapshotInternal(meta)
+	return lm.restoreFromSnapshotInternal(ctx, meta)
 }
 
 // RestoreFromSnapshotUnsafe updates the log manager's state after a snapshot has been installed
@@ -1854,11 +1854,12 @@ func (lm *logManager) RestoreFromSnapshotUnsafe(
 		"snapshotTerm", meta.LastIncludedTerm,
 		"nodeID", lm.id)
 
-	return lm.restoreFromSnapshotInternal(meta)
+	return lm.restoreFromSnapshotInternal(ctx, meta)
 }
 
 // restoreFromSnapshotInternal contains the core logic for snapshot restoration.
 func (lm *logManager) restoreFromSnapshotInternal(
+	ctx context.Context,
 	meta types.SnapshotMetadata,
 ) error {
 	oldState := lm.loadLastState()
@@ -1876,10 +1877,40 @@ func (lm *logManager) restoreFromSnapshotInternal(
 		return fmt.Errorf("invalid snapshot metadata: LastIncludedTerm cannot be 0")
 	}
 
-	lm.updateCachedStateLocked(meta.LastIncludedIndex, meta.LastIncludedTerm)
-
 	currentFirstIndex := lm.storage.FirstLogIndex()
 	currentLastIndex := lm.storage.LastLogIndex()
+
+	cachedIndex := meta.LastIncludedIndex
+	cachedTerm := meta.LastIncludedTerm
+
+	if currentLastIndex > meta.LastIncludedIndex {
+		if currentFirstIndex == 0 || currentFirstIndex > meta.LastIncludedIndex+1 {
+			lm.logger.Warnw("restoreFromSnapshotInternal: log gap detected after snapshot",
+				"snapshotIndex", meta.LastIncludedIndex,
+				"actualFirstIndex", currentFirstIndex,
+				"actualLastIndex", currentLastIndex,
+				"nodeID", lm.id)
+
+			return fmt.Errorf(
+				"log state inconsistent after snapshot: gap between snapshot index %d and first log index %d",
+				meta.LastIncludedIndex,
+				currentFirstIndex,
+			)
+		}
+
+		lastTerm, err := lm.fetchEntryTerm(ctx, currentLastIndex)
+		if err != nil {
+			return fmt.Errorf(
+				"failed to fetch term for last log index %d after snapshot: %w",
+				currentLastIndex,
+				err,
+			)
+		}
+		cachedIndex = currentLastIndex
+		cachedTerm = lastTerm
+	}
+
+	lm.updateCachedStateLocked(cachedIndex, cachedTerm)
 	newState := lm.loadLastState()
 
 	lm.logger.Infow("restoreFromSnapshotInternal: state updated",
@@ -1893,26 +1924,7 @@ func (lm *logManager) restoreFromSnapshotInternal(
 		"storageLastIndex", currentLastIndex,
 		"nodeID", lm.id)
 
-	// Verify consistency
-	expectedFirstIndex := meta.LastIncludedIndex + 1
-	if currentLastIndex > meta.LastIncludedIndex {
-		if currentFirstIndex != expectedFirstIndex {
-			lm.logger.Warnw("restoreFromSnapshotInternal: log state inconsistent after snapshot",
-				"snapshotIndex", meta.LastIncludedIndex,
-				"expectedFirstIndex", expectedFirstIndex,
-				"actualFirstIndex", currentFirstIndex,
-				"actualLastIndex", currentLastIndex,
-				"nodeID", lm.id)
-
-			return fmt.Errorf(
-				"log state inconsistent after snapshot: expected first index %d, got %d",
-				expectedFirstIndex,
-				currentFirstIndex,
-			)
-		}
-	}
-
-	lm.metrics.ObserveLogState(currentFirstIndex, meta.LastIncludedIndex, meta.LastIncludedTerm)
+	lm.metrics.ObserveLogState(currentFirstIndex, cachedIndex, cachedTerm)
 
 	lm.logger.Infow("restoreFromSnapshotInternal completed successfully",
 		"snapshotIndex", meta.LastIncludedIndex,

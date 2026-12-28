@@ -53,6 +53,7 @@ type raftNode struct {
 
 	applyEntryTimeout   time.Duration
 	fetchEntriesTimeout time.Duration
+	maxApplyBatchSize   int
 }
 
 // SetNetworkManager injects the network manager dependency into the replication manager.
@@ -450,7 +451,7 @@ func (r *raftNode) AppendEntries(
 	if isHeartbeat {
 		r.metrics.IncCounter("raft_heartbeat_received_total")
 	} else {
-		r.metrics.ObserveAppendEntriesRejected("log_inconsistency")
+		r.metrics.IncCounter("raft_append_entries_received_total")
 		r.metrics.AddCounter("raft_append_entries_entry_count", float64(len(args.Entries)))
 	}
 
@@ -621,7 +622,10 @@ func (r *raftNode) determineApplyRange(
 ) (types.Index, types.Index) {
 	nextApplyIdx := lastAppliedIdx + 1
 
-	batchLimit := types.Index(DefaultMaxApplyBatchSize)
+	batchLimit := types.Index(r.maxApplyBatchSize)
+	if batchLimit <= 0 {
+		batchLimit = types.Index(DefaultMaxApplyBatchSize)
+	}
 
 	endIdx := nextApplyIdx + batchLimit
 	if endIdx > commitIdx+1 {

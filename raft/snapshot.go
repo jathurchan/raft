@@ -173,11 +173,18 @@ type incomingSnapshot struct {
 	data              []byte
 }
 
+type termScopedSnapshotStateUpdater interface {
+	SetPeerSnapshotInProgressForTerm(peerID types.NodeID, term types.Term, inProgress bool) bool
+}
+
 // snapshotManager is a concrete implementation of the SnapshotManager interface.
 type snapshotManager struct {
 	mu            *sync.RWMutex   // Raft's mutex protecting state fields
 	applyMu       *sync.Mutex     // Serializes RestoreSnapshot with applyEntries
 	installMu     sync.Mutex      // Serializes snapshot creation/installation
+	opsMu         sync.Mutex      // Coordinates snapshotOpsWg.Add with Stop()
+	stopped       bool            // True once Stop() has begun
+	stopOnce      sync.Once       // Ensures Stop() runs once
 	isShutdown    *atomic.Bool    // Shared flag indicating Raft shutdown
 	snapshotOpsWg *sync.WaitGroup // Wait group for in-flight snapshot operations
 
@@ -414,15 +421,46 @@ func (sm *snapshotManager) Tick(ctx context.Context) {
 		"role", role,
 	)
 
-	sm.snapshotOpsWg.Add(1)
-	sm.snapshotOpsCounter.Add(1)
+	if !sm.beginSnapshotOp() {
+		return
+	}
 
 	go func() {
-		defer sm.snapshotOpsWg.Done()
-		defer sm.snapshotOpsCounter.Add(-1)
+		defer sm.endSnapshotOp()
 
 		sm.createSnapshot(context.Background())
 	}()
+}
+
+func (sm *snapshotManager) beginSnapshotOp() bool {
+	sm.opsMu.Lock()
+	defer sm.opsMu.Unlock()
+	if sm.stopped || sm.isShutdown.Load() {
+		return false
+	}
+	sm.snapshotOpsWg.Add(1)
+	sm.snapshotOpsCounter.Add(1)
+	return true
+}
+
+func (sm *snapshotManager) endSnapshotOp() {
+	sm.snapshotOpsCounter.Add(-1)
+	sm.snapshotOpsWg.Done()
+}
+
+func (sm *snapshotManager) clearIncomingSnapshot() {
+	sm.incomingMu.Lock()
+	sm.incoming = nil
+	sm.incomingMu.Unlock()
+}
+
+func (sm *snapshotManager) pruneIncomingSnapshot(minValidIndex types.Index, currentTerm types.Term) {
+	sm.incomingMu.Lock()
+	if sm.incoming != nil &&
+		(sm.incoming.term < currentTerm || sm.incoming.lastIncludedIndex <= minValidIndex) {
+		sm.incoming = nil
+	}
+	sm.incomingMu.Unlock()
 }
 
 // createSnapshot orchestrates the process of creating a new snapshot.
@@ -450,7 +488,7 @@ func (sm *snapshotManager) createSnapshot(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	if metadata.LastIncludedIndex == 0 && len(data) == 0 {
+	if metadata.LastIncludedIndex == 0 {
 		sm.logger.Infow("Applier returned empty snapshot; skipping persistence and finalization")
 		sm.metrics.ObserveSnapshot(SnapshotActionCapture, SnapshotStatusFailure,
 			"reason", string(SnapshotReasonEmptySnapshot))
@@ -501,13 +539,14 @@ func (sm *snapshotManager) captureSnapshot(
 			sm.logger.Infow(
 				"Applier returned zero index and empty data, interpreting as empty snapshot",
 			)
-			return types.SnapshotMetadata{}, nil, nil
+		} else {
+			sm.logger.Warnw(
+				"Applier returned snapshot with index 0 and non-empty data; skipping snapshot",
+				"dataSize",
+				len(data),
+			)
 		}
-		sm.logger.Warnw(
-			"Applier returned snapshot with index 0 but non-empty data",
-			"dataSize",
-			len(data),
-		)
+		return types.SnapshotMetadata{}, nil, nil
 	}
 
 	termCtx, cancelTerm := context.WithTimeout(ctx, defaultSnapshotLogTermTimeout)
@@ -699,10 +738,10 @@ func (sm *snapshotManager) HandleInstallSnapshot(
 		return nil, ErrShuttingDown
 	}
 
-	sm.snapshotOpsCounter.Add(1)
-	sm.snapshotOpsWg.Add(1)
-	defer sm.snapshotOpsCounter.Add(-1)
-	defer sm.snapshotOpsWg.Done()
+	if !sm.beginSnapshotOp() {
+		return nil, ErrShuttingDown
+	}
+	defer sm.endSnapshotOp()
 
 	start := sm.clock.Now()
 	sm.logger.Infow("Received InstallSnapshot RPC",
@@ -778,14 +817,19 @@ func (sm *snapshotManager) processInstallSnapshot(
 		currentTerm, _, _ = sm.stateMgr.GetState()
 		reply.Term = currentTerm
 	}
+	if steppedDown {
+		sm.pruneIncomingSnapshot(0, currentTerm)
+	}
 
 	incomingMeta := types.SnapshotMetadata{
 		LastIncludedIndex: args.LastIncludedIndex,
 		LastIncludedTerm:  args.LastIncludedTerm,
 	}
+	commitIndex := sm.stateMgr.GetCommitIndex()
 	if sm.isStaleSnapshot(incomingMeta) ||
-		incomingMeta.LastIncludedIndex <= sm.stateMgr.GetCommitIndex() {
+		incomingMeta.LastIncludedIndex <= commitIndex {
 		currMeta := sm.GetSnapshotMetadata()
+		sm.pruneIncomingSnapshot(max(currMeta.LastIncludedIndex, commitIndex), currentTerm)
 		sm.logger.Infow(
 			"Ignoring stale InstallSnapshot RPC: this node already has everything it contains",
 			"receivedIndex",
@@ -844,15 +888,31 @@ func (sm *snapshotManager) assembleSnapshotChunk(
 	defer sm.incomingMu.Unlock()
 
 	if args.Offset == 0 {
-		sm.incoming = nil
+		if sm.incoming != nil &&
+			(args.Term < sm.incoming.term ||
+				(args.Term == sm.incoming.term && args.LastIncludedIndex < sm.incoming.lastIncludedIndex)) {
+			return nil, false, fmt.Errorf(
+				"%w: stale start chunk index %d term %d while receiving index %d term %d",
+				ErrSnapshotChunkOutOfOrder,
+				args.LastIncludedIndex,
+				args.Term,
+				sm.incoming.lastIncludedIndex,
+				sm.incoming.term,
+			)
+		}
 		if !args.MoreChunks {
+			sm.incoming = nil
 			return args.Data, true, nil
 		}
+		data := make([]byte, len(args.Data))
+		copy(data, args.Data)
 		sm.incoming = &incomingSnapshot{
 			term:              args.Term,
 			lastIncludedIndex: args.LastIncludedIndex,
 			lastIncludedTerm:  args.LastIncludedTerm,
+			data:              data,
 		}
+		return nil, false, nil
 	}
 
 	in := sm.incoming
@@ -860,7 +920,6 @@ func (sm *snapshotManager) assembleSnapshotChunk(
 		in.lastIncludedIndex != args.LastIncludedIndex ||
 		in.lastIncludedTerm != args.LastIncludedTerm ||
 		uint64(len(in.data)) != args.Offset {
-		sm.incoming = nil
 		return nil, false, fmt.Errorf(
 			"%w: index %d, offset %d",
 			ErrSnapshotChunkOutOfOrder,
@@ -1011,13 +1070,29 @@ func (sm *snapshotManager) SendSnapshot(
 		return
 	}
 
-	sm.snapshotOpsCounter.Add(1)
-	sm.snapshotOpsWg.Add(1)
-	defer sm.snapshotOpsCounter.Add(-1)
-	defer sm.snapshotOpsWg.Done()
+	if !sm.beginSnapshotOp() {
+		sm.logger.Debugw("SendSnapshot aborted: snapshot manager stopping", "peer", targetID)
+		return
+	}
+	defer sm.endSnapshotOp()
 
-	sm.peerStateUpdater.SetPeerSnapshotInProgress(targetID, true)
-	defer sm.peerStateUpdater.SetPeerSnapshotInProgress(targetID, false)
+	if scoped, ok := sm.peerStateUpdater.(termScopedSnapshotStateUpdater); ok {
+		if !scoped.SetPeerSnapshotInProgressForTerm(targetID, term, true) {
+			return
+		}
+		defer scoped.SetPeerSnapshotInProgressForTerm(targetID, term, false)
+	} else {
+		currentTerm, role, _ := sm.stateMgr.GetState()
+		if role != types.RoleLeader || currentTerm != term {
+			return
+		}
+		sm.peerStateUpdater.SetPeerSnapshotInProgress(targetID, true)
+		defer func() {
+			if ct, r, _ := sm.stateMgr.GetState(); r == types.RoleLeader && ct == term {
+				sm.peerStateUpdater.SetPeerSnapshotInProgress(targetID, false)
+			}
+		}()
+	}
 
 	start := sm.clock.Now()
 	sm.logger.Infow("Starting snapshot send process",
@@ -1291,37 +1366,45 @@ func (sm *snapshotManager) processSnapshotReply(
 
 // Stop gracefully waits for ongoing snapshot operations to complete.
 func (sm *snapshotManager) Stop() {
-	sm.logger.Infow("Stopping snapshot manager...")
+	sm.stopOnce.Do(func() {
+		sm.logger.Infow("Stopping snapshot manager...")
 
-	activeOps := sm.snapshotOpsCounter.Load()
-	if activeOps == 0 {
-		sm.logger.Infow("No active snapshot operations. Snapshot manager stopped cleanly.")
-		return
-	}
+		sm.opsMu.Lock()
+		sm.stopped = true
+		activeOps := sm.snapshotOpsCounter.Load()
+		sm.opsMu.Unlock()
 
-	sm.logger.Infow("Waiting for active snapshot operations to complete...",
-		"activeOperations", activeOps)
+		sm.clearIncomingSnapshot()
 
-	waitCh := make(chan struct{})
-	timer := sm.clock.NewTimer(defaultSnapshotStopTimeout)
-	defer timer.Stop()
+		if activeOps == 0 {
+			sm.logger.Infow("No active snapshot operations. Snapshot manager stopped cleanly.")
+			return
+		}
 
-	go func() {
-		sm.snapshotOpsWg.Wait()
-		close(waitCh)
-	}()
+		sm.logger.Infow("Waiting for active snapshot operations to complete...",
+			"activeOperations", activeOps)
 
-	select {
-	case <-waitCh:
-		sm.logger.Infow("All snapshot operations completed cleanly.")
-	case <-timer.Chan(): //
-		remaining := sm.snapshotOpsCounter.Load()
-		sm.logger.Warnw("Timeout waiting for snapshot operations to finish",
-			"timeout", defaultSnapshotStopTimeout,
-			"remainingOperations", remaining)
-	}
+		waitCh := make(chan struct{})
+		timer := sm.clock.NewTimer(defaultSnapshotStopTimeout)
+		defer timer.Stop()
 
-	sm.logger.Infow("Snapshot manager stopped.")
+		go func() {
+			sm.snapshotOpsWg.Wait()
+			close(waitCh)
+		}()
+
+		select {
+		case <-waitCh:
+			sm.logger.Infow("All snapshot operations completed cleanly.")
+		case <-timer.Chan(): //
+			remaining := sm.snapshotOpsCounter.Load()
+			sm.logger.Warnw("Timeout waiting for snapshot operations to finish",
+				"timeout", defaultSnapshotStopTimeout,
+				"remainingOperations", remaining)
+		}
+
+		sm.logger.Infow("Snapshot manager stopped.")
+	})
 }
 
 // restoreSnapshot applies snapshot data to the Applier and updates Raft state.

@@ -1414,8 +1414,8 @@ func TestRaftLog_LogManager_RestoreFromSnapshot(t *testing.T) {
 		t.Fatalf("RestoreFromSnapshot failed: %v", err)
 	}
 
-	if lastIdx, lastTerm := lm.GetConsistentLastState(); lastIdx != 3 || lastTerm != 1 {
-		t.Errorf("Expected last state (3,1), got (%d,%d)", lastIdx, lastTerm)
+	if lastIdx, lastTerm := lm.GetConsistentLastState(); lastIdx != 5 || lastTerm != 1 {
+		t.Errorf("Expected last state (5,1), got (%d,%d)", lastIdx, lastTerm)
 	}
 }
 
@@ -1439,8 +1439,8 @@ func TestRaftLog_LogManager_RestoreFromSnapshotUnsafe(t *testing.T) {
 		t.Fatalf("RestoreFromSnapshotUnsafe failed: %v", err)
 	}
 
-	if lastIdx, lastTerm := lm.GetConsistentLastState(); lastIdx != 4 || lastTerm != 1 {
-		t.Errorf("Expected last state (4,1), got (%d,%d)", lastIdx, lastTerm)
+	if lastIdx, lastTerm := lm.GetConsistentLastState(); lastIdx != 5 || lastTerm != 1 {
+		t.Errorf("Expected last state (5,1), got (%d,%d)", lastIdx, lastTerm)
 	}
 }
 
@@ -1766,12 +1766,12 @@ func TestRaftLog_RestoreFromSnapshot_ValidationAndShutdown(t *testing.T) {
 		t.Fatal("Expected error for LastIncludedTerm == 0")
 	}
 
-	// Inconsistent log state: currentLastIndex (5) > LastIncludedIndex (2), but currentFirstIndex (1) != 3
-	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); err == nil {
-		t.Fatal("Expected error for inconsistent log state after snapshot")
+	// Uncompacted log [1..5] covers snapshot index 2 with no gap and preserves tail.
+	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); err != nil {
+		t.Fatalf("Expected RestoreFromSnapshot to succeed with uncompacted log, got %v", err)
 	}
 
-	// Consistent log state: truncate prefix to 3 first, then restore at index 2
+	// Consistent compacted log state: truncate prefix to 3 first, then restore at index 2
 	if err := store.TruncateLogPrefix(ctx, 3); err != nil {
 		t.Fatalf("TruncateLogPrefix failed: %v", err)
 	}
@@ -1784,6 +1784,60 @@ func TestRaftLog_RestoreFromSnapshot_ValidationAndShutdown(t *testing.T) {
 	if err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 1}); !errors.Is(err, ErrShuttingDown) {
 		t.Fatalf("Expected ErrShuttingDown, got %v", err)
 	}
+}
+
+func TestLogManager_RestoreFromSnapshot_PreservesTailAndValidatesGap(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PreservesEntriesPastSnapshotWithBoundaryRetained", func(t *testing.T) {
+		lm, store, _ := setupLogManager(t)
+		entries := prepareTestEntries(1, 5, 2)
+		if err := lm.AppendEntries(ctx, entries); err != nil {
+			t.Fatalf("AppendEntries failed: %v", err)
+		}
+		// Keep boundary entry 2 along with tail [3..5].
+		if err := store.TruncateLogPrefix(ctx, 2); err != nil {
+			t.Fatalf("TruncateLogPrefix failed: %v", err)
+		}
+
+		err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 2})
+		testutil.AssertNoError(t, err)
+		lastIdx, lastTerm := lm.GetConsistentLastState()
+		testutil.AssertEqual(t, types.Index(5), lastIdx, "must preserve cached last index past snapshot")
+		testutil.AssertEqual(t, types.Term(2), lastTerm, "must preserve cached last term past snapshot")
+	})
+
+	t.Run("RejectsGapBetweenSnapshotAndFirstLogEntry", func(t *testing.T) {
+		lm, store, _ := setupLogManager(t)
+		entries := prepareTestEntries(1, 5, 2)
+		if err := lm.AppendEntries(ctx, entries); err != nil {
+			t.Fatalf("AppendEntries failed: %v", err)
+		}
+		// Gap: first index is 4 > snapshot index 2 + 1 (3).
+		if err := store.TruncateLogPrefix(ctx, 4); err != nil {
+			t.Fatalf("TruncateLogPrefix failed: %v", err)
+		}
+
+		err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 2, LastIncludedTerm: 2})
+		testutil.AssertError(t, err, "must reject log gap after snapshot")
+	})
+
+	t.Run("UpdatesCachedStateWhenLogBehindSnapshot", func(t *testing.T) {
+		lm, store, _ := setupLogManager(t)
+		entries := prepareTestEntries(1, 3, 1)
+		if err := lm.AppendEntries(ctx, entries); err != nil {
+			t.Fatalf("AppendEntries failed: %v", err)
+		}
+		if err := store.TruncateLogPrefix(ctx, 4); err != nil {
+			t.Fatalf("TruncateLogPrefix failed: %v", err)
+		}
+
+		err := lm.RestoreFromSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 10, LastIncludedTerm: 3})
+		testutil.AssertNoError(t, err)
+		lastIdx, lastTerm := lm.GetConsistentLastState()
+		testutil.AssertEqual(t, types.Index(10), lastIdx)
+		testutil.AssertEqual(t, types.Term(3), lastTerm)
+	})
 }
 
 func TestLogManager_InstallSnapshotBoundary(t *testing.T) {
