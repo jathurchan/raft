@@ -72,7 +72,7 @@ func setupTestReplicationManager(
 		Metrics:        metrics,
 		Logger:         logger.NewNoOpLogger(),
 		Clock:          clock,
-		IsShutdownFlag: isShutdown,
+		IsShutdown: isShutdown,
 		ApplyNotifyCh:  applyCh,
 	}
 
@@ -127,7 +127,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "Mu is required",
@@ -145,7 +145,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "ID is required",
@@ -163,7 +163,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "QuorumSize must be > 0",
@@ -181,7 +181,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "StateMgr is required",
@@ -199,7 +199,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "LogMgr is required",
@@ -217,7 +217,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "SnapshotMgr is required",
@@ -235,7 +235,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        nil,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "Metrics is required",
@@ -253,7 +253,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         nil,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "Logger is required",
@@ -271,7 +271,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          nil,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "Clock is required",
@@ -289,13 +289,13 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  nil,
 				},
 				errorMsg: "ApplyNotifyCh is required",
 			},
 			{
-				name: "NilIsShutdownFlag",
+				name: "NilIsShutdown",
 				deps: ReplicationManagerDeps{
 					Mu:             mockMu,
 					ID:             "node1",
@@ -307,10 +307,10 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: nil,
+					IsShutdown: nil,
 					ApplyNotifyCh:  mockApplyCh,
 				},
-				errorMsg: "IsShutdownFlag is required",
+				errorMsg: "IsShutdown is required",
 			},
 			{
 				name: "NilPeersMap",
@@ -326,7 +326,7 @@ func TestNewReplicationManager(t *testing.T) {
 					Metrics:        mockMetrics,
 					Logger:         mockLogger,
 					Clock:          mockClock,
-					IsShutdownFlag: mockIsShutdown,
+					IsShutdown: mockIsShutdown,
 					ApplyNotifyCh:  mockApplyCh,
 				},
 				errorMsg: "Peers map is required",
@@ -1923,6 +1923,9 @@ func TestReplicationManager_Stop(t *testing.T) {
 
 		rm.Stop()
 
+		// Verify shutdown flag is set
+		testutil.AssertTrue(t, rm.isShutdown.Load())
+
 		// Verify cleanup
 		rm.mu.RLock()
 		testutil.AssertEqual(t, 0, len(rm.peerStates))
@@ -2078,7 +2081,7 @@ func TestReplicationManager_EdgeCases(t *testing.T) {
 			Metrics:        metrics,
 			Logger:         logger.NewNoOpLogger(),
 			Clock:          newMockClock(),
-			IsShutdownFlag: isShutdown,
+			IsShutdown: isShutdown,
 			ApplyNotifyCh:  applyCh,
 		}
 

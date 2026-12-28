@@ -390,36 +390,44 @@ func (nm *gRPCNetworkManager) stopInternal() error {
 		}
 	}
 
-	nm.mu.RLock()
-	peerIDs := make([]types.NodeID, 0, len(nm.peerClients))
-	for id := range nm.peerClients {
-		peerIDs = append(peerIDs, id)
+	type peerConnToClose struct {
+		peerID types.NodeID
+		conn   *grpc.ClientConn
 	}
-	nm.mu.RUnlock()
+
+	nm.mu.Lock()
+	connsToClose := make([]peerConnToClose, 0, len(nm.peerClients))
+	for peerID, pc := range nm.peerClients {
+		if pc == nil {
+			continue
+		}
+		pc.mu.Lock()
+		conn := pc.conn
+		pc.conn = nil
+		pc.connected.Store(false)
+		pc.mu.Unlock()
+		if conn != nil {
+			connsToClose = append(connsToClose, peerConnToClose{peerID: peerID, conn: conn})
+		}
+	}
+	nm.mu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, id := range peerIDs {
+	for _, item := range connsToClose {
 		wg.Add(1)
-		go func(peerID types.NodeID) {
+		go func(peerID types.NodeID, conn *grpc.ClientConn) {
 			defer wg.Done()
-			nm.mu.Lock()
-			pc, exists := nm.peerClients[peerID]
-			connToClose := pc.conn // To check conn existence after getting lock
-			nm.mu.Unlock()
-
-			if exists && connToClose != nil {
-				nm.logger.Debugw("Closing client connection to peer", "peer_id", peerID)
-				if cerr := connToClose.Close(); cerr != nil {
-					nm.logger.Warnw(
-						"Error closing connection to peer",
-						"peer_id",
-						peerID,
-						"error",
-						cerr,
-					)
-				}
+			nm.logger.Debugw("Closing client connection to peer", "peer_id", peerID)
+			if cerr := conn.Close(); cerr != nil {
+				nm.logger.Warnw(
+					"Error closing connection to peer",
+					"peer_id",
+					peerID,
+					"error",
+					cerr,
+				)
 			}
-		}(id)
+		}(item.peerID, item.conn)
 	}
 	wg.Wait()
 	nm.logger.Debugw("Finished closing client connections")
@@ -1200,8 +1208,12 @@ func (nm *gRPCNetworkManager) ResetConnection(ctx context.Context, peerID types.
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
+	if nm.isShutdown.Load() {
+		return ErrShuttingDown
+	}
+
 	pc, exists := nm.peerClients[peerID]
-	if !exists {
+	if !exists || pc == nil {
 		// If no connection state exists, create it. This will trigger a connection attempt.
 		_, err := nm.getOrCreatePeerClientLocked(ctx, peerID)
 		return err
@@ -1228,11 +1240,15 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClient(
 	ctx context.Context,
 	peerID types.NodeID,
 ) (*peerConnection, error) {
+	if nm.isShutdown.Load() {
+		return nil, ErrShuttingDown
+	}
+
 	nm.mu.RLock()
 	client, exists := nm.peerClients[peerID]
 	nm.mu.RUnlock()
 
-	if exists && client.hasConn() {
+	if exists && client != nil && client.hasConn() {
 		return client, nil
 	}
 
@@ -1246,8 +1262,12 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 	ctx context.Context,
 	peerID types.NodeID,
 ) (*peerConnection, error) {
+	if nm.isShutdown.Load() {
+		return nil, ErrShuttingDown
+	}
+
 	client, exists := nm.peerClients[peerID]
-	if exists && client.hasConn() {
+	if exists && client != nil && client.hasConn() {
 		return client, nil // Another goroutine connected it
 	}
 
@@ -1256,7 +1276,7 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 		return nil, fmt.Errorf("peer %s not found in configuration: %w", peerID, ErrPeerNotFound)
 	}
 
-	if !exists {
+	if !exists || client == nil {
 		client = &peerConnection{id: peerID, addr: peerCfg.Address}
 		nm.peerClients[peerID] = client
 	}
@@ -1272,6 +1292,10 @@ func (nm *gRPCNetworkManager) getOrCreatePeerClientLocked(
 func (nm *gRPCNetworkManager) connectToPeerLocked(
 	client *peerConnection,
 ) error {
+	if nm.isShutdown.Load() {
+		return ErrShuttingDown
+	}
+
 	client.mu.Lock()
 	defer client.mu.Unlock()
 
