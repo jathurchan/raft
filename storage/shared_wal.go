@@ -428,7 +428,7 @@ func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
 	if w.activeFile == nil || w.activeSize >= w.opts.SegmentSize {
 		if err := w.rotateSegment(); err != nil {
 			for _, req := range batch {
-				req.err = fmt.Errorf("%w: rotate segment: %v", ErrStorageIO, err)
+				req.err = fmt.Errorf("%w: rotate segment: %w", ErrStorageIO, err)
 				close(req.done)
 			}
 			return
@@ -467,7 +467,7 @@ func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
 			}
 		}
 		for _, req := range batch {
-			req.err = fmt.Errorf("%w: wal write: %v", ErrStorageIO, err)
+			req.err = fmt.Errorf("%w: wal write: %w", ErrStorageIO, err)
 			close(req.done)
 		}
 		return
@@ -482,7 +482,7 @@ func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
 				w.activeSize = baseOffset
 			}
 			for _, req := range batch {
-				req.err = fmt.Errorf("%w: wal sync: %v", ErrStorageIO, err)
+				req.err = fmt.Errorf("%w: wal sync: %w", ErrStorageIO, err)
 				close(req.done)
 			}
 			return
@@ -840,7 +840,7 @@ func (w *SharedWAL) readCommand(meta walEntryMeta) ([]byte, error) {
 
 	cmd := make([]byte, meta.CmdLen)
 	if _, err := f.ReadAt(cmd, meta.CmdOffset); err != nil {
-		return nil, fmt.Errorf("%w: read command: %v", ErrStorageIO, err)
+		return nil, fmt.Errorf("%w: read command: %w", ErrStorageIO, err)
 	}
 	return cmd, nil
 }
@@ -1323,16 +1323,16 @@ func (gs *groupStorage) SaveSnapshot(ctx context.Context, metadata types.Snapsho
 
 	groupDir := gs.groupSnapDir()
 	if err := os.MkdirAll(groupDir, ownRWXOthRX); err != nil {
-		return fmt.Errorf("%w: mkdir snapshot dir: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: mkdir snapshot dir: %w", ErrStorageIO, err)
 	}
 	if err := syncDir(gs.wal.snapDir); err != nil {
-		return fmt.Errorf("%w: sync snapshots root dir: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: sync snapshots root dir: %w", ErrStorageIO, err)
 	}
 
 	seq := gs.wal.snapSeq.Add(1)
 	tmpDir, err := os.MkdirTemp(groupDir, "tmp-*")
 	if err != nil {
-		return fmt.Errorf("%w: mkdir temp snapshot dir: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: mkdir temp snapshot dir: %w", ErrStorageIO, err)
 	}
 	uniqueTag := strings.TrimPrefix(filepath.Base(tmpDir), "tmp-")
 	verName := fmt.Sprintf("snap-%020d-%020d-%s-%010d", metadata.LastIncludedIndex, metadata.LastIncludedTerm, uniqueTag, seq)
@@ -1346,33 +1346,33 @@ func (gs *groupStorage) SaveSnapshot(ctx context.Context, metadata types.Snapsho
 	metaBytes, err := json.Marshal(env)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("%w: marshal snapshot meta: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: marshal snapshot meta: %w", ErrStorageIO, err)
 	}
 
 	if err := writeFileAtomic(filepath.Join(tmpDir, snapshotDataFilename), data); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("%w: write snapshot data: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: write snapshot data: %w", ErrStorageIO, err)
 	}
 	if err := writeFileAtomic(filepath.Join(tmpDir, snapshotMetaFilename), metaBytes); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("%w: write snapshot meta: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: write snapshot meta: %w", ErrStorageIO, err)
 	}
 	if err := syncDir(tmpDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("%w: sync temp snapshot dir: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: sync temp snapshot dir: %w", ErrStorageIO, err)
 	}
 
 	if err := os.Rename(tmpDir, verDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("%w: commit snapshot dir: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: commit snapshot dir: %w", ErrStorageIO, err)
 	}
 	if err := syncDir(groupDir); err != nil {
-		return fmt.Errorf("%w: sync snapshot dir after rename: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: sync snapshot dir after rename: %w", ErrStorageIO, err)
 	}
 
 	currentPath := filepath.Join(groupDir, snapshotCurrentFilename)
 	if err := writeFileAtomic(currentPath, []byte(verName)); err != nil {
-		return fmt.Errorf("%w: update snapshot CURRENT pointer: %v", ErrStorageIO, err)
+		return fmt.Errorf("%w: update snapshot CURRENT pointer: %w", ErrStorageIO, err)
 	}
 
 	// Best-effort cleanup of older snapshot versions and stale tmp dirs.
@@ -1416,7 +1416,7 @@ func (gs *groupStorage) LoadSnapshot(ctx context.Context) (types.SnapshotMetadat
 		if os.IsNotExist(err) {
 			return types.SnapshotMetadata{}, nil, ErrNoSnapshot
 		}
-		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot CURRENT: %v", ErrStorageIO, err)
+		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot CURRENT: %w", ErrStorageIO, err)
 	}
 	verName := strings.TrimSpace(string(currentBytes))
 	if verName == "" || strings.ContainsAny(verName, `/\`) {
@@ -1429,12 +1429,12 @@ func (gs *groupStorage) LoadSnapshot(ctx context.Context) (types.SnapshotMetadat
 		if os.IsNotExist(err) {
 			return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: snapshot metadata missing for %s", ErrCorruptedSnapshot, verName)
 		}
-		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot meta: %v", ErrStorageIO, err)
+		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot meta: %w", ErrStorageIO, err)
 	}
 
 	var env snapshotEnvelope
 	if err := json.Unmarshal(metaBytes, &env); err != nil {
-		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: %v", ErrCorruptedSnapshot, err)
+		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: %w", ErrCorruptedSnapshot, err)
 	}
 
 	data, err := os.ReadFile(filepath.Join(verDir, snapshotDataFilename))
@@ -1442,7 +1442,7 @@ func (gs *groupStorage) LoadSnapshot(ctx context.Context) (types.SnapshotMetadat
 		if os.IsNotExist(err) {
 			return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: snapshot data missing for %s", ErrCorruptedSnapshot, verName)
 		}
-		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot data: %v", ErrStorageIO, err)
+		return types.SnapshotMetadata{}, nil, fmt.Errorf("%w: read snapshot data: %w", ErrStorageIO, err)
 	}
 
 	if int64(len(data)) != env.DataSize {
