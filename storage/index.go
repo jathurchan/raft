@@ -176,8 +176,22 @@ func (is *defaultIndexService) scanLogAndBuildMap(logPath string) (buildResult, 
 			}, nil
 
 		case err != nil:
+			if errors.Is(err, ErrCorruptedLog) {
+				return is.buildCorruptionResult(indexMap, lastIndex,
+					is.handleCorruption(logPath, entryOffset, "read failure", err))
+			}
+			return buildResult{}, fmt.Errorf(
+				"%w: failed to read log entry at offset %d: %w",
+				ErrStorageIO,
+				entryOffset,
+				err,
+			)
+		}
+
+		// Reject zero-indexed entries unconditionally.
+		if entry.Index == 0 {
 			return is.buildCorruptionResult(indexMap, lastIndex,
-				is.handleCorruption(logPath, entryOffset, "read failure", err))
+				is.handleCorruption(logPath, entryOffset, "invalid zero index", nil))
 		}
 
 		// Ensure log indices are strictly increasing and contiguous
@@ -408,10 +422,6 @@ func (is *defaultIndexService) readEntriesInRange(
 		entry, n, err := is.reader.ReadAtOffset(file, pair.Offset, pair.Index)
 
 		if errors.Is(err, io.EOF) {
-			if n > 0 {
-				entries = append(entries, entry)
-				totalBytes += n
-			}
 			is.logger.Infow("Reached EOF during ReadInRange", "lastIndex", pair.Index)
 			break
 		}

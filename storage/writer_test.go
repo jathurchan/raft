@@ -829,3 +829,43 @@ func TestLogAppenderRollbackPerformed(t *testing.T) {
 		"Expected 'rolling back write operation' message to be logged",
 	)
 }
+
+func TestLogWriter_WritesEntryInSingleWriteCall(t *testing.T) {
+	var writeCalls int
+	var written []byte
+	f := &mockFile{
+		Reader: bytes.NewReader(nil),
+		WriteFunc: func(p []byte) (int, error) {
+			writeCalls++
+			written = append(written, p...)
+			return len(p), nil
+		},
+	}
+
+	writer := newLogWriter(newBinarySerializer(), logger.NewNoOpLogger())
+	entries := []types.LogEntry{{Index: 1, Term: 1, Command: []byte("hello")}}
+
+	offsets, finalOffset, err := writer.WriteEntriesToFile(context.Background(), f, 0, entries)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, 1, writeCalls, "expected length prefix and payload in a single Write call")
+	testutil.AssertLen(t, offsets, 1)
+	testutil.AssertEqual(t, int64(len(written)), finalOffset)
+}
+
+func TestLogRewriter_ReplaceLogFileSyncsParentDir(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.DirFunc = func(p string) string { return "/test" }
+	fs.files["/test/log.dat.tmp"] = []byte("tmp")
+	rewriter := newLogRewriter("/test/log.dat", fs, newJsonSerializer(), logger.NewNoOpLogger()).(*defaultLogRewriter)
+
+	err := rewriter.replaceLogFile("/test/log.dat.tmp")
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, []string{"/test"}, fs.syncedDirs)
+
+	fs.files["/test/log.dat.tmp"] = []byte("tmp2")
+	fs.SyncDirFunc = func(dir string) error {
+		return errors.New("dir sync failed")
+	}
+	err = rewriter.replaceLogFile("/test/log.dat.tmp")
+	testutil.AssertErrorIs(t, err, ErrStorageIO)
+}

@@ -33,6 +33,7 @@ type fileSystem interface {
 	AtomicWrite(path string, data []byte, perm os.FileMode) error
 	WriteMaybeAtomic(path string, data []byte, perm os.FileMode, atomic bool) error
 	AppendFile(name string) (file, error)
+	SyncDir(dir string) error
 }
 
 // file defines an interface for file-level operations.
@@ -129,14 +130,42 @@ func (fs defaultFileSystem) Exists(name string) (bool, error) {
 	return false, err
 }
 
-// Truncate resizes the specified file to the given size.
+// Truncate resizes the specified file to the given size and syncs it to disk.
 func (fs defaultFileSystem) Truncate(name string, size int64) error {
-	return os.Truncate(name, size)
+	if err := os.Truncate(name, size); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
-// WriteFile writes data to the specified file with the given permissions.
+// WriteFile writes data to the specified file with the given permissions and syncs it to disk.
 func (fs defaultFileSystem) WriteFile(name string, data []byte, perm os.FileMode) error {
-	return os.WriteFile(name, data, perm)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	n, err := f.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if syncErr := f.Sync(); syncErr != nil {
+		_ = f.Close()
+		return syncErr
+	}
+	return f.Close()
 }
 
 // Rename renames (moves) a file from oldPath to newPath.
@@ -176,13 +205,36 @@ func (fs defaultFileSystem) Join(elem ...string) string {
 
 // AppendFile opens the specified file in append mode (creating it if it does not exist)
 // and returns a handle that implements the file interface. Data written will be appended
-// to the end of the file.
+// to the end of the file. When a new file is created, its parent directory is synced.
 func (fs defaultFileSystem) AppendFile(name string) (file, error) {
+	_, statErr := os.Stat(name)
+	created := os.IsNotExist(statErr)
+
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, ownRWOthR)
 	if err != nil {
 		return nil, err
 	}
+	if created {
+		if syncErr := fs.SyncDir(fs.Dir(name)); syncErr != nil {
+			_ = f.Close()
+			return nil, syncErr
+		}
+	}
 	return &defaultFile{File: f}, nil
+}
+
+// SyncDir flushes directory metadata updates (renames, creations, deletions) to disk.
+func (fs defaultFileSystem) SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // defaultFile wraps *os.File to implement the file interface.

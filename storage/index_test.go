@@ -137,7 +137,7 @@ func TestIndexService_Build(t *testing.T) {
 				fs.files[logPath] = []byte{0x01, 0x02, 0x03}
 				r.AddEntry(types.LogEntry{Term: 1, Index: 1, Command: []byte("cmd1")}, 10)
 				r.AddEntry(types.LogEntry{Term: 1, Index: 2, Command: []byte("cmd2")}, 15)
-				r.AddError(errors.New("simulated read error"), 5)
+				r.AddError(ErrCorruptedLog, 5)
 			},
 			expectedResult: buildResult{
 				IndexMap: []types.IndexOffsetPair{
@@ -159,7 +159,7 @@ func TestIndexService_Build(t *testing.T) {
 				fs.files[logPath] = []byte{0x01, 0x02, 0x03}
 				r.AddEntry(types.LogEntry{Term: 1, Index: 1, Command: []byte("cmd1")}, 10)
 				r.AddEntry(types.LogEntry{Term: 1, Index: 2, Command: []byte("cmd2")}, 15)
-				r.AddError(errors.New("simulated read error"), 5)
+				r.AddError(ErrCorruptedLog, 5)
 				fs.truncateErr = errors.New("disk full")
 			},
 			expectedResult: buildResult{
@@ -1162,11 +1162,9 @@ func TestIndexService_ReadInRange(t *testing.T) {
 				{Index: 1, Offset: 0},
 			},
 			start: 1,
-			end:   2,
-			expected: []types.LogEntry{
-				{Term: 1, Index: 1, Command: []byte("cmd1")},
-			},
-			expectedBytesRead: 10,
+			end:               2,
+			expected:          []types.LogEntry{},
+			expectedBytesRead: 0,
 			expectError:       false,
 		},
 		{
@@ -1328,4 +1326,90 @@ func TestEstimateCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScanLogAndBuildMap_TruncatesTornTrailingPrefix(t *testing.T) {
+	dir := t.TempDir()
+	fs := newFileSystem()
+	logPath := fs.Path(dir, logFilename)
+	ser := newBinarySerializer()
+	log := logger.NewNoOpLogger()
+
+	// Write 2 valid entries, then append 2 stray bytes simulating a torn length prefix.
+	f, err := fs.AppendFile(logPath)
+	testutil.RequireNoError(t, err)
+	writer := newLogWriter(ser, log)
+	_, validEnd, err := writer.WriteEntriesToFile(context.Background(), f, 0, diskEntries(1, 2))
+	testutil.RequireNoError(t, err)
+	_, err = f.Write([]byte{0x00, 0x05})
+	testutil.RequireNoError(t, err)
+	testutil.RequireNoError(t, f.Close())
+
+	reader := newLogEntryReader(maxEntrySizeBytes, lengthPrefixSize, ser, log)
+	svc := newIndexServiceWithReader(fs, reader, log)
+
+	res, err := svc.Build(logPath)
+	testutil.RequireNoError(t, err)
+	testutil.AssertTrue(t, res.Truncated, "expected torn tail to be truncated")
+	testutil.AssertEqual(t, types.Index(2), res.LastValidIndex)
+	testutil.AssertLen(t, res.IndexMap, 2)
+
+	info, err := fs.Stat(logPath)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, validEnd, info.Size(), "expected log.dat truncated back to last valid entry")
+}
+
+func TestReadEntriesInRange_DoesNotAppendZeroEntryOnEOF(t *testing.T) {
+	r := newMockLogEntryReader()
+	r.AddEOF(types.LogEntry{Index: 1}, 2, 0)
+	svc := &defaultIndexService{fs: newMockFileSystem(), reader: r, logger: logger.NewNoOpLogger()}
+	entries, _, err := svc.readEntriesInRange(
+		context.Background(),
+		&mockFile{Reader: newMockReader(nil)},
+		[]types.IndexOffsetPair{{Index: 1, Offset: 0}},
+		0,
+		2,
+		1,
+	)
+	testutil.AssertNoError(t, err)
+	testutil.AssertLen(t, entries, 0)
+}
+
+func TestScanLogAndBuildMap_DoesNotTruncateOnTransientIOError(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.files["/tmp/log.dat"] = []byte("dummy")
+	truncateCalled := false
+	fs.TruncateFunc = func(path string, size int64) error {
+		truncateCalled = true
+		return nil
+	}
+
+	r := newMockLogEntryReader()
+	r.AddEntry(types.LogEntry{Index: 1, Term: 1}, 10)
+	r.AddError(errors.New("EIO"), 0)
+	svc := newIndexServiceWithReader(fs, r, logger.NewNoOpLogger())
+
+	_, err := svc.Build("/tmp/log.dat")
+	testutil.AssertErrorIs(t, err, ErrStorageIO)
+	testutil.AssertFalse(t, truncateCalled, "must not truncate log.dat on transient I/O error")
+}
+
+func TestScanLogAndBuildMap_RejectsZeroIndexFirstEntry(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.files["/tmp/log.dat"] = []byte("dummy")
+	truncateCalled := false
+	fs.TruncateFunc = func(path string, size int64) error {
+		truncateCalled = true
+		return nil
+	}
+
+	r := newMockLogEntryReader()
+	r.AddEntry(types.LogEntry{Index: 0, Term: 1}, 10)
+	svc := newIndexServiceWithReader(fs, r, logger.NewNoOpLogger())
+
+	res, err := svc.Build("/tmp/log.dat")
+	testutil.AssertNoError(t, err)
+	testutil.AssertTrue(t, res.Truncated, "expected zero index first entry to be treated as corruption")
+	testutil.AssertTrue(t, truncateCalled, "expected log truncation at zero-index entry")
+	testutil.AssertLen(t, res.IndexMap, 0)
 }

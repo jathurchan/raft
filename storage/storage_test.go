@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1492,7 +1493,7 @@ func TestMetricsEnabled(t *testing.T) {
 			}
 
 			deps.metadataSvc.SyncMetadataFromIndexMapFunc = func(path string, indexMap []types.IndexOffsetPair, currentFirst, currentLast types.Index, context string, useAtomicWrite bool) (types.Index, types.Index, error) {
-				if context == "AppendLogEntries" {
+				if context == "AppendLogEntries" || context == "syncLogStateFromIndexMap" {
 					return 1, 2, nil // After appending entry 2
 				}
 				if context == "TruncateLogSuffix" {
@@ -2917,4 +2918,194 @@ func TestFileStorage_SaveState_IOError(t *testing.T) {
 	err := s.SaveState(context.Background(), types.PersistentState{CurrentTerm: 1})
 	testutil.AssertError(t, err)
 	testutil.AssertErrorIs(t, err, ErrStorageIO)
+}
+
+func TestAppendLogEntries_RollbackTruncatesLogFileOnSyncFailure(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableIndexMap = true
+
+	deps, err := DefaultFileStorageDeps(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+
+	origMeta := deps.MetadataService
+	failMeta := false
+	deps.MetadataService = &mockMetadataService{
+		LoadMetadataFunc: origMeta.LoadMetadata,
+		SaveMetadataFunc: origMeta.SaveMetadata,
+		SyncMetadataFromIndexMapFunc: func(
+			path string,
+			indexMap []types.IndexOffsetPair,
+			currentFirst, currentLast types.Index,
+			ctxName string,
+			useAtomicWrite bool,
+		) (types.Index, types.Index, error) {
+			if failMeta {
+				return currentFirst, currentLast, errors.New("metadata sync failed")
+			}
+			return origMeta.SyncMetadataFromIndexMap(path, indexMap, currentFirst, currentLast, ctxName, useAtomicWrite)
+		},
+		ValidateMetadataRangeFunc: origMeta.ValidateMetadataRange,
+	}
+
+	st, err := newFileStorageWithDeps(StorageConfig{Dir: dir}, opts, deps)
+	testutil.RequireNoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 2)))
+	logPath := filepath.Join(dir, logFilename)
+	beforeInfo, err := os.Stat(logPath)
+	testutil.RequireNoError(t, err)
+
+	failMeta = true
+	err = st.AppendLogEntries(ctx, diskEntries(3, 3))
+	testutil.AssertError(t, err)
+
+	afterInfo, err := os.Stat(logPath)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, beforeInfo.Size(), afterInfo.Size(), "expected log.dat truncated back to pre-append size")
+	testutil.AssertEqual(t, types.Index(2), st.LastLogIndex())
+}
+
+func TestAppendLogEntries_ReadsLastIndexUnderWriteLock(t *testing.T) {
+	ctx := context.Background()
+	st := newDiskStorage(t, t.TempDir())
+	defer func() { _ = st.Close() }()
+
+	s := st.(*FileStorage)
+	s.logMu.Lock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		// While writer holds logMu, this goroutine would read stale lastLogIndex==0
+		// before acquiring logMu if the load happens outside DoWrite.
+		errCh <- st.AppendLogEntries(ctx, diskEntries(1, 1))
+	}()
+
+	// Give the goroutine time to load stale lastLogIndex if unlocked.
+	time.Sleep(25 * time.Millisecond)
+
+	// Simulate an append that completed while logMu was held.
+	_, appendErr := s.logAppender.Append(ctx, diskEntries(1, 1), 0)
+	testutil.RequireNoError(t, appendErr)
+	s.firstLogIndex.Store(1)
+	s.lastLogIndex.Store(1)
+	s.indexToOffsetMap = []types.IndexOffsetPair{{Index: 1, Offset: 0}}
+	s.logMu.Unlock()
+
+	err := <-errCh
+	testutil.AssertErrorIs(t, err, ErrNonContiguousEntries)
+}
+
+func TestAppendLogEntries_PersistsMetadataWithIndexMapEnabled(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableIndexMap = true
+	st, err := NewFileStorageWithOptions(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 3)))
+
+	metaBytes, err := os.ReadFile(filepath.Join(dir, metadataFilename))
+	testutil.RequireNoError(t, err)
+	meta, err := newJsonSerializer().UnmarshalMetadata(metaBytes)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, types.Index(1), meta.FirstIndex)
+	testutil.AssertEqual(t, types.Index(3), meta.LastIndex)
+}
+
+func TestAppendLogEntries_PersistsMetadataWithIndexMapDisabled(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := DefaultFileStorageOptions()
+	opts.Features.EnableIndexMap = false
+	st, err := NewFileStorageWithOptions(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 3)))
+	testutil.RequireNoError(t, st.Close())
+
+	reopened, err := NewFileStorageWithOptions(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+	defer func() { _ = reopened.Close() }()
+
+	testutil.AssertEqual(t, types.Index(1), reopened.FirstLogIndex())
+	testutil.AssertEqual(t, types.Index(3), reopened.LastLogIndex())
+	entry, err := reopened.GetLogEntry(ctx, 2)
+	testutil.RequireNoError(t, err)
+	testutil.AssertEqual(t, types.Index(2), entry.Index)
+}
+
+func TestClose_WaitsForAsyncSnapshotTruncation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	opts := DefaultFileStorageOptions()
+	opts.AutoTruncateOnSnapshot = true
+	opts.Features.EnableAsyncTruncation = true
+	opts.RetainedLogSize = 0
+
+	deps, err := DefaultFileStorageDeps(StorageConfig{Dir: dir}, opts, logger.NewNoOpLogger())
+	testutil.RequireNoError(t, err)
+
+	origRewriter := deps.LogRewriter
+	started := make(chan struct{}, 1)
+	finished := make(chan struct{}, 1)
+	deps.LogRewriter = &mockLogRewriter{
+		rewriteFunc: func(rctx context.Context, entries []types.LogEntry) ([]types.IndexOffsetPair, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			time.Sleep(120 * time.Millisecond)
+			offsets, err := origRewriter.Rewrite(rctx, entries)
+			select {
+			case finished <- struct{}{}:
+			default:
+			}
+			return offsets, err
+		},
+	}
+
+	st, err := newFileStorageWithDeps(StorageConfig{Dir: dir}, opts, deps)
+	testutil.RequireNoError(t, err)
+	testutil.RequireNoError(t, st.AppendLogEntries(ctx, diskEntries(1, 10)))
+	testutil.RequireNoError(t, st.SaveSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 5, LastIncludedTerm: 1}, []byte("s")))
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("async truncation did not start")
+	}
+
+	testutil.RequireNoError(t, st.Close())
+
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Close() returned before async snapshot truncation finished")
+	}
+}
+
+func TestFileStorage_RejectsOperationsAfterClose(t *testing.T) {
+	ctx := context.Background()
+	st := newDiskStorage(t, t.TempDir())
+	testutil.RequireNoError(t, st.Close())
+
+	testutil.AssertError(t, st.SaveState(ctx, types.PersistentState{CurrentTerm: 1}))
+	_, err := st.LoadState(ctx)
+	testutil.AssertError(t, err)
+	testutil.AssertError(t, st.AppendLogEntries(ctx, diskEntries(1, 1)))
+	_, err = st.GetLogEntries(ctx, 1, 2)
+	testutil.AssertError(t, err)
+	_, err = st.GetLogEntry(ctx, 1)
+	testutil.AssertError(t, err)
+	testutil.AssertError(t, st.TruncateLogPrefix(ctx, 1))
+	testutil.AssertError(t, st.TruncateLogSuffix(ctx, 1))
+	testutil.AssertError(t, st.SaveSnapshot(ctx, types.SnapshotMetadata{LastIncludedIndex: 1, LastIncludedTerm: 1}, []byte("s")))
+	_, _, err = st.LoadSnapshot(ctx)
+	testutil.AssertError(t, err)
+	testutil.AssertError(t, st.ResetLog(ctx, types.LogEntry{Index: 1, Term: 1}))
 }

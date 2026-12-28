@@ -45,6 +45,9 @@ func atomicRenameOrCleanup(fs fileSystem, tmpPath, finalPath string) error {
 		_ = fs.Remove(tmpPath)
 		return fmt.Errorf("failed to rename temp file: %w", err)
 	}
+	if err := fs.SyncDir(fs.Dir(finalPath)); err != nil {
+		return fmt.Errorf("failed to sync parent directory after rename: %w", err)
+	}
 
 	return nil
 }

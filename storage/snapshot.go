@@ -2,11 +2,23 @@ package storage
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 
 	"github.com/jathurchan/raft/logger"
 	"github.com/jathurchan/raft/types"
 )
+
+func encodeSnapshotPayload(meta types.SnapshotMetadata, data []byte) []byte {
+	buf := make([]byte, snapshotDataHeaderSize+len(data))
+	copy(buf[0:4], snapshotDataMagic)
+	binary.BigEndian.PutUint64(buf[4:12], uint64(meta.LastIncludedIndex))
+	binary.BigEndian.PutUint64(buf[12:20], uint64(meta.LastIncludedTerm))
+	binary.BigEndian.PutUint32(buf[20:24], crc32.ChecksumIEEE(data))
+	copy(buf[snapshotDataHeaderSize:], data)
+	return buf
+}
 
 // snapshotWriteHooks provides lifecycle callbacks during snapshot writing.
 type snapshotWriteHooks struct {
@@ -117,7 +129,7 @@ func (w *defaultSnapshotWriter) prepareSnapshotFiles(
 		return err
 	}
 
-	if err := w.writeSnapshotData(ctx, tmpDataPath, data); err != nil {
+	if err := w.writeSnapshotData(ctx, tmpDataPath, encodeSnapshotPayload(metadata, data)); err != nil {
 		return err
 	}
 
@@ -143,7 +155,7 @@ func (w *defaultSnapshotWriter) writeSnapshotData(
 		}
 	}()
 
-	if w.enableChunkedIO && len(data) > w.chunkSize {
+	if w.enableChunkedIO && w.chunkSize > 0 && len(data) > w.chunkSize {
 		return writeChunks(ctx, file, data, w.chunkSize)
 	}
 
@@ -165,7 +177,9 @@ func (w *defaultSnapshotWriter) commitSnapshotFiles(
 	}
 
 	if err := atomicRenameOrCleanup(w.fs, tmpDataPath, finalDataPath); err != nil {
-		_ = w.fs.Remove(finalMetaPath) // rollback
+		if exists, statErr := w.fs.Exists(tmpDataPath); statErr != nil || !exists {
+			_ = w.fs.Remove(finalMetaPath) // rollback only if temp data is gone
+		}
 		return fmt.Errorf("%w: failed to commit snapshot data: %w", ErrStorageIO, err)
 	}
 
@@ -206,6 +220,31 @@ func (sr *defaultSnapshotReader) Read(ctx context.Context) (types.SnapshotMetada
 	data, err := sr.readSnapshotData(ctx, snapshotPath)
 	if err != nil {
 		return types.SnapshotMetadata{}, nil, err
+	}
+
+	if len(data) >= snapshotDataHeaderSize && string(data[:4]) == snapshotDataMagic {
+		embeddedIndex := types.Index(binary.BigEndian.Uint64(data[4:12]))
+		embeddedTerm := types.Term(binary.BigEndian.Uint64(data[12:20]))
+		embeddedCRC := binary.BigEndian.Uint32(data[20:24])
+		payload := data[snapshotDataHeaderSize:]
+
+		if embeddedIndex != metaPath.LastIncludedIndex || embeddedTerm != metaPath.LastIncludedTerm {
+			return types.SnapshotMetadata{}, nil, fmt.Errorf(
+				"%w: header (%d/%d) does not match metadata (%d/%d)",
+				ErrCorruptedSnapshot,
+				embeddedIndex,
+				embeddedTerm,
+				metaPath.LastIncludedIndex,
+				metaPath.LastIncludedTerm,
+			)
+		}
+		if crc32.ChecksumIEEE(payload) != embeddedCRC {
+			return types.SnapshotMetadata{}, nil, fmt.Errorf(
+				"%w: snapshot data CRC mismatch",
+				ErrCorruptedSnapshot,
+			)
+		}
+		data = payload
 	}
 
 	sr.logger.Infow("Snapshot loaded",
