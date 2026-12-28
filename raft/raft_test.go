@@ -1352,3 +1352,53 @@ func TestRaft_RaftNode_HandleLeaderChanges(t *testing.T) {
 		}
 	})
 }
+
+func TestRaftNode_CandidateStepDownOnRPCErrorStillResetsElectionState(t *testing.T) {
+	t.Run("AppendEntries", func(t *testing.T) {
+		r, stateMgr, _, electionMgr, _, replicationMgr, _, _ := createTestRaftNode(t)
+		var stateCalls atomic.Int32
+		stateMgr.getStateFunc = func() (types.Term, types.NodeRole, types.NodeID) {
+			if stateCalls.Add(1) == 1 {
+				return 2, types.RoleCandidate, unknownNodeID
+			}
+			return 3, types.RoleFollower, "leader-2"
+		}
+		replicationMgr.handleAppendEntriesErr = errors.New("log read failed after step-down")
+
+		_, err := r.AppendEntries(context.Background(), &types.AppendEntriesArgs{
+			Term:     3,
+			LeaderID: "leader-2",
+		})
+		testutil.AssertError(t, err)
+		testutil.AssertEqual(
+			t,
+			1,
+			electionMgr.resetTimerCalled,
+			"ResetTimerOnHeartbeat must be called when candidate steps down even if AppendEntries returns an error",
+		)
+	})
+
+	t.Run("InstallSnapshot", func(t *testing.T) {
+		r, stateMgr, _, electionMgr, snapshotMgr, _, _, _ := createTestRaftNode(t)
+		var stateCalls atomic.Int32
+		stateMgr.getStateFunc = func() (types.Term, types.NodeRole, types.NodeID) {
+			if stateCalls.Add(1) == 1 {
+				return 2, types.RoleCandidate, unknownNodeID
+			}
+			return 3, types.RoleFollower, "leader-2"
+		}
+		snapshotMgr.handleInstallSnapshotErr = errors.New("snapshot failed after step-down")
+
+		_, err := r.InstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term:     3,
+			LeaderID: "leader-2",
+		})
+		testutil.AssertError(t, err)
+		testutil.AssertEqual(
+			t,
+			1,
+			electionMgr.resetTimerCalled,
+			"ResetTimerOnHeartbeat must be called when candidate steps down even if InstallSnapshot returns an error",
+		)
+	})
+}
