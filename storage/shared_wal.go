@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -90,8 +92,12 @@ type SharedWAL struct {
 	closeCh  chan struct{}
 	doneCh   chan struct{}
 
+	opMu      sync.Mutex
+	submitWg  sync.WaitGroup
+	opWg      sync.WaitGroup
 	closed    atomic.Bool
 	closeOnce sync.Once
+	closeErr  error
 
 	// Metrics
 	appendOps       atomic.Uint64
@@ -169,6 +175,12 @@ func NewMultiGroupStorage(cfg StorageConfig, opts SharedWALOptions, lg logger.Lo
 // ForGroup returns a Storage adapter for the specified groupID backed by this SharedWAL.
 // Close() on the returned adapter is a no-op; SharedWAL.Close() owns the underlying files.
 func (w *SharedWAL) ForGroup(groupID string) Storage {
+	if groupID == "" {
+		panic("storage: SharedWAL.ForGroup requires a non-empty groupID")
+	}
+	if len(groupID) > math.MaxUint16 {
+		panic("storage: SharedWAL.ForGroup groupID exceeds maximum length")
+	}
 	g := w.getOrCreateGroup(groupID)
 	return &groupStorage{
 		wal:     w,
@@ -177,18 +189,37 @@ func (w *SharedWAL) ForGroup(groupID string) Storage {
 	}
 }
 
-// Close flushes pending writes, closes all WAL segment files, and stops the writer goroutine.
-func (w *SharedWAL) Close() error {
-	if w.closed.Swap(true) {
-		return nil
+func (w *SharedWAL) beginOp() bool {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	if w.closed.Load() {
+		return false
 	}
+	w.opWg.Add(1)
+	return true
+}
 
+func (w *SharedWAL) endOp() {
+	w.opWg.Done()
+}
+
+// Close flushes pending writes, waits for in-flight operations, closes all WAL segment files,
+// and stops the writer goroutine.
+func (w *SharedWAL) Close() error {
 	w.closeOnce.Do(func() {
+		w.opMu.Lock()
+		w.closed.Store(true)
 		close(w.closeCh)
-	})
-	<-w.doneCh
+		w.opMu.Unlock()
 
-	return w.closeFiles()
+		w.submitWg.Wait()
+		close(w.submitCh)
+		<-w.doneCh
+
+		w.opWg.Wait()
+		w.closeErr = w.closeFiles()
+	})
+	return w.closeErr
 }
 
 func (w *SharedWAL) closeFiles() error {
@@ -298,6 +329,7 @@ func (w *SharedWAL) getOrCreateGroup(groupID string) *walGroupState {
 }
 
 type walWriteReq struct {
+	ctx           context.Context
 	records       [][]byte
 	relCmdOffsets []int64 // relative offset of command payload within each record, or -1
 	cmdLens       []uint32
@@ -311,24 +343,34 @@ func (w *SharedWAL) submit(ctx context.Context, req *walWriteReq) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if w.closed.Load() {
-		return ErrStorageIO
-	}
 
+	w.opMu.Lock()
+	if w.closed.Load() {
+		w.opMu.Unlock()
+		return ErrStorageClosed
+	}
+	w.submitWg.Add(1)
+	w.opMu.Unlock()
+
+	req.ctx = ctx
+	enqueued := false
 	select {
 	case w.submitCh <- req:
+		enqueued = true
 	case <-w.closeCh:
-		return ErrStorageIO
 	case <-ctx.Done():
+		w.submitWg.Done()
 		return ctx.Err()
+	}
+	w.submitWg.Done()
+	if !enqueued {
+		return ErrStorageClosed
 	}
 
-	select {
-	case <-req.done:
-		return req.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	// Once enqueued, wait until the writer completes so in-memory state stays
+	// consistent with what is flushed to disk.
+	<-req.done
+	return req.err
 }
 
 func (w *SharedWAL) runWriter() {
@@ -340,32 +382,20 @@ func (w *SharedWAL) runWriter() {
 	for {
 		batch = batch[:0]
 
-		select {
-		case first := <-w.submitCh:
-			batch = append(batch, first)
-		case <-w.closeCh:
-			// Drain remaining queued requests before exiting.
-			for len(batch) < w.opts.MaxBatchSize {
-				select {
-				case req := <-w.submitCh:
-					batch = append(batch, req)
-				default:
-					if len(batch) > 0 {
-						w.flushBatch(batch, &buf)
-					}
-					return
-				}
-			}
-			if len(batch) > 0 {
-				w.flushBatch(batch, &buf)
-			}
+		first, ok := <-w.submitCh
+		if !ok {
 			return
 		}
+		batch = append(batch, first)
 
 		// Coalesce all immediately available requests into this batch.
 		for len(batch) < w.opts.MaxBatchSize {
 			select {
-			case req := <-w.submitCh:
+			case req, ok := <-w.submitCh:
+				if !ok {
+					w.flushBatch(batch, &buf)
+					return
+				}
 				batch = append(batch, req)
 			default:
 				goto flush
@@ -378,7 +408,24 @@ func (w *SharedWAL) runWriter() {
 }
 
 func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
-	if w.activeSize >= w.opts.SegmentSize {
+	// Skip requests whose context expired before any bytes hit disk.
+	active := batch[:0]
+	for _, req := range batch {
+		if req.ctx != nil {
+			if err := req.ctx.Err(); err != nil {
+				req.err = err
+				close(req.done)
+				continue
+			}
+		}
+		active = append(active, req)
+	}
+	if len(active) == 0 {
+		return
+	}
+	batch = active
+
+	if w.activeFile == nil || w.activeSize >= w.opts.SegmentSize {
 		if err := w.rotateSegment(); err != nil {
 			for _, req := range batch {
 				req.err = fmt.Errorf("%w: rotate segment: %v", ErrStorageIO, err)
@@ -408,7 +455,17 @@ func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
 
 	data := buf.Bytes()
 	n, err := w.activeFile.Write(data)
-	if err != nil {
+	if err != nil || n != len(data) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			if terr := w.activeFile.Truncate(baseOffset); terr != nil {
+				w.activeSize = w.opts.SegmentSize
+			} else {
+				w.activeSize = baseOffset
+			}
+		}
 		for _, req := range batch {
 			req.err = fmt.Errorf("%w: wal write: %v", ErrStorageIO, err)
 			close(req.done)
@@ -419,6 +476,11 @@ func (w *SharedWAL) flushBatch(batch []*walWriteReq, buf *bytes.Buffer) {
 
 	if w.opts.SyncOnAppend {
 		if err := w.activeFile.Sync(); err != nil {
+			if terr := w.activeFile.Truncate(baseOffset); terr != nil {
+				w.activeSize = w.opts.SegmentSize
+			} else {
+				w.activeSize = baseOffset
+			}
 			for _, req := range batch {
 				req.err = fmt.Errorf("%w: wal sync: %v", ErrStorageIO, err)
 				close(req.done)
@@ -447,12 +509,16 @@ func (w *SharedWAL) segmentPath(segID uint64) string {
 
 func (w *SharedWAL) rotateSegment() error {
 	if w.activeFile != nil {
-		if err := w.activeFile.Sync(); err != nil {
+		old := w.activeFile
+		if err := old.Sync(); err != nil {
 			return err
 		}
-		if err := w.activeFile.Close(); err != nil {
+		if err := old.Close(); err != nil {
 			return err
 		}
+		w.segMu.Lock()
+		w.activeFile = nil
+		w.segMu.Unlock()
 	}
 
 	nextSeg := w.activeSeg + 1
@@ -463,16 +529,19 @@ func (w *SharedWAL) rotateSegment() error {
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		_ = os.Remove(path)
 		return err
 	}
 	if err := syncDir(w.walDir); err != nil {
 		_ = f.Close()
+		_ = os.Remove(path)
 		return err
 	}
 
 	rf, err := os.Open(path)
 	if err != nil {
 		_ = f.Close()
+		_ = os.Remove(path)
 		return err
 	}
 
@@ -513,7 +582,7 @@ func (w *SharedWAL) recover() error {
 	}
 
 	dirDirty := false
-	for _, segID := range segIDs {
+	for i, segID := range segIDs {
 		path := w.segmentPath(segID)
 		info, err := os.Stat(path)
 		if err != nil {
@@ -524,6 +593,15 @@ func (w *SharedWAL) recover() error {
 			return err
 		}
 		if validEnd != info.Size() {
+			if i != len(segIDs)-1 {
+				return fmt.Errorf(
+					"%w: historical WAL segment %d corrupted at offset %d (size %d)",
+					ErrCorruptedLog,
+					segID,
+					validEnd,
+					info.Size(),
+				)
+			}
 			w.logger.Warnw("Truncating torn WAL segment tail",
 				"segment_id", segID,
 				"orig_size", info.Size(),
@@ -652,6 +730,18 @@ func (w *SharedWAL) replaySegment(segID uint64, path string) (int64, error) {
 			if 20+int(cmdLen) != len(payload) {
 				return offset, nil
 			}
+			if idx == 0 {
+				return offset, fmt.Errorf("%w: invalid log index 0 for group %q", ErrCorruptedLog, groupID)
+			}
+			if g.firstLogIndex != 0 && idx != g.lastLogIndex+1 {
+				return offset, fmt.Errorf(
+					"%w: non-contiguous log entry %d (expected %d) for group %q",
+					ErrCorruptedLog,
+					idx,
+					g.lastLogIndex+1,
+					groupID,
+				)
+			}
 			cmdOffset := payloadStartInFile + 20
 			meta := walEntryMeta{
 				Index:     idx,
@@ -673,12 +763,14 @@ func (w *SharedWAL) replaySegment(segID uint64, path string) (int64, error) {
 			idx := types.Index(binary.BigEndian.Uint64(payload[0:8]))
 			if g.firstLogIndex != 0 && idx >= g.firstLogIndex && idx <= g.lastLogIndex {
 				cut := int(idx - g.firstLogIndex)
-				g.entries = g.entries[:cut]
-				if len(g.entries) == 0 {
-					g.firstLogIndex = 0
-					g.lastLogIndex = 0
-				} else {
-					g.lastLogIndex = g.entries[len(g.entries)-1].Index
+				if cut >= 0 && cut <= len(g.entries) {
+					g.entries = g.entries[:cut]
+					if len(g.entries) == 0 {
+						g.firstLogIndex = 0
+						g.lastLogIndex = 0
+					} else {
+						g.lastLogIndex = g.entries[len(g.entries)-1].Index
+					}
 				}
 			}
 
@@ -694,8 +786,10 @@ func (w *SharedWAL) replaySegment(segID uint64, path string) (int64, error) {
 					g.lastLogIndex = 0
 				} else {
 					cut := int(idx - g.firstLogIndex)
-					g.entries = append([]walEntryMeta(nil), g.entries[cut:]...)
-					g.firstLogIndex = idx
+					if cut > 0 && cut <= len(g.entries) {
+						g.entries = append([]walEntryMeta(nil), g.entries[cut:]...)
+						g.firstLogIndex = idx
+					}
 				}
 			}
 
@@ -708,6 +802,9 @@ func (w *SharedWAL) replaySegment(segID uint64, path string) (int64, error) {
 			cmdLen := binary.BigEndian.Uint32(payload[16:20])
 			if 20+int(cmdLen) != len(payload) {
 				return offset, nil
+			}
+			if idx == 0 {
+				return offset, fmt.Errorf("%w: invalid reset log index 0 for group %q", ErrCorruptedLog, groupID)
 			}
 			cmdOffset := payloadStartInFile + 20
 			g.entries = []walEntryMeta{{
@@ -750,10 +847,16 @@ func (w *SharedWAL) readCommand(meta walEntryMeta) ([]byte, error) {
 
 // encodeWALRecord frames a single record as one contiguous byte slice:
 // [bodyLen(4)][crc32(4)][recType(1)][groupIDLen(2)][groupID][payload]
-func encodeWALRecord(recType byte, groupID string, payload []byte) ([]byte, int64) {
+func encodeWALRecord(recType byte, groupID string, payload []byte) ([]byte, int64, error) {
 	gidBytes := []byte(groupID)
-	bodyLen := 1 + 2 + len(gidBytes) + len(payload)
-	rec := make([]byte, walRecordHeaderSize+bodyLen)
+	if len(gidBytes) > math.MaxUint16 {
+		return nil, 0, fmt.Errorf("%w: group ID length %d exceeds maximum %d", ErrStorageIO, len(gidBytes), math.MaxUint16)
+	}
+	bodyLen := int64(1) + 2 + int64(len(gidBytes)) + int64(len(payload))
+	if bodyLen > maxWALBodyLen {
+		return nil, 0, fmt.Errorf("%w: WAL record body length %d exceeds maximum %d", ErrStorageIO, bodyLen, maxWALBodyLen)
+	}
+	rec := make([]byte, walRecordHeaderSize+int(bodyLen))
 
 	binary.BigEndian.PutUint32(rec[0:4], uint32(bodyLen))
 	rec[walRecordHeaderSize] = recType
@@ -765,12 +868,12 @@ func encodeWALRecord(recType byte, groupID string, payload []byte) ([]byte, int6
 	binary.BigEndian.PutUint32(rec[4:8], crc)
 
 	payloadStart := int64(walRecordHeaderSize + 3 + len(gidBytes))
-	return rec, payloadStart
+	return rec, payloadStart, nil
 }
 
-func sanitizeGroupID(groupID string) string {
-	replacer := strings.NewReplacer("/", "_", "\\", "_", "..", "_")
-	return replacer.Replace(groupID)
+// groupSnapDirName returns a collision-free, filesystem-safe directory name for groupID.
+func groupSnapDirName(groupID string) string {
+	return "g-" + hex.EncodeToString([]byte(groupID))
 }
 
 func syncDir(dir string) error {
@@ -825,19 +928,26 @@ func (gs *groupStorage) SaveState(ctx context.Context, st types.PersistentState)
 		return err
 	}
 	if gs.wal.closed.Load() {
-		return ErrStorageIO
+		return ErrStorageClosed
+	}
+
+	votedBytes := []byte(st.VotedFor)
+	if len(votedBytes) > math.MaxUint16 {
+		return fmt.Errorf("%w: votedFor length %d exceeds maximum %d", ErrStorageIO, len(votedBytes), math.MaxUint16)
 	}
 
 	gs.state.writeMu.Lock()
 	defer gs.state.writeMu.Unlock()
 
-	votedBytes := []byte(st.VotedFor)
 	payload := make([]byte, 8+2+len(votedBytes))
 	binary.BigEndian.PutUint64(payload[0:8], uint64(st.CurrentTerm))
 	binary.BigEndian.PutUint16(payload[8:10], uint16(len(votedBytes)))
 	copy(payload[10:], votedBytes)
 
-	rec, _ := encodeWALRecord(walRecState, gs.groupID, payload)
+	rec, _, err := encodeWALRecord(walRecState, gs.groupID, payload)
+	if err != nil {
+		return err
+	}
 	req := &walWriteReq{
 		records:       [][]byte{rec},
 		relCmdOffsets: []int64{-1},
@@ -863,7 +973,7 @@ func (gs *groupStorage) LoadState(ctx context.Context) (types.PersistentState, e
 		return types.PersistentState{}, err
 	}
 	if gs.wal.closed.Load() {
-		return types.PersistentState{}, ErrStorageIO
+		return types.PersistentState{}, ErrStorageClosed
 	}
 
 	gs.state.mu.RLock()
@@ -877,10 +987,13 @@ func (gs *groupStorage) AppendLogEntries(ctx context.Context, entries []types.Lo
 		return err
 	}
 	if gs.wal.closed.Load() {
-		return ErrStorageIO
+		return ErrStorageClosed
 	}
 	if len(entries) == 0 {
 		return ErrEmptyEntries
+	}
+	if entries[0].Index == 0 {
+		return ErrIndexOutOfRange
 	}
 
 	for i := 1; i < len(entries); i++ {
@@ -908,13 +1021,19 @@ func (gs *groupStorage) AppendLogEntries(ctx context.Context, entries []types.Lo
 	cmdLens := make([]uint32, len(entries))
 
 	for i, e := range entries {
+		if uint64(len(e.Command)) > math.MaxUint32 {
+			return fmt.Errorf("%w: command length %d exceeds maximum %d", ErrStorageIO, len(e.Command), uint64(math.MaxUint32))
+		}
 		payload := make([]byte, 20+len(e.Command))
 		binary.BigEndian.PutUint64(payload[0:8], uint64(e.Index))
 		binary.BigEndian.PutUint64(payload[8:16], uint64(e.Term))
 		binary.BigEndian.PutUint32(payload[16:20], uint32(len(e.Command)))
 		copy(payload[20:], e.Command)
 
-		rec, payloadStart := encodeWALRecord(walRecAppend, gs.groupID, payload)
+		rec, payloadStart, err := encodeWALRecord(walRecAppend, gs.groupID, payload)
+		if err != nil {
+			return err
+		}
 		records[i] = rec
 		relOffsets[i] = payloadStart + 20
 		cmdLens[i] = uint32(len(e.Command))
@@ -957,9 +1076,10 @@ func (gs *groupStorage) GetLogEntries(ctx context.Context, start, end types.Inde
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if gs.wal.closed.Load() {
-		return nil, ErrStorageIO
+	if !gs.wal.beginOp() {
+		return nil, ErrStorageClosed
 	}
+	defer gs.wal.endOp()
 	if start >= end {
 		return nil, ErrInvalidLogRange
 	}
@@ -994,9 +1114,10 @@ func (gs *groupStorage) GetLogEntry(ctx context.Context, index types.Index) (typ
 	if err := ctx.Err(); err != nil {
 		return types.LogEntry{}, err
 	}
-	if gs.wal.closed.Load() {
-		return types.LogEntry{}, ErrStorageIO
+	if !gs.wal.beginOp() {
+		return types.LogEntry{}, ErrStorageClosed
 	}
+	defer gs.wal.endOp()
 
 	gs.state.mu.RLock()
 	if gs.state.firstLogIndex == 0 || index < gs.state.firstLogIndex || index > gs.state.lastLogIndex {
@@ -1022,7 +1143,7 @@ func (gs *groupStorage) TruncateLogSuffix(ctx context.Context, index types.Index
 		return err
 	}
 	if gs.wal.closed.Load() {
-		return ErrStorageIO
+		return ErrStorageClosed
 	}
 
 	gs.state.writeMu.Lock()
@@ -1033,13 +1154,25 @@ func (gs *groupStorage) TruncateLogSuffix(ctx context.Context, index types.Index
 	last := gs.state.lastLogIndex
 	gs.state.mu.RUnlock()
 
-	if last == 0 || index > last || index < first {
+	if first == 0 && last == 0 {
+		return nil
+	}
+	if index == 0 || index > last+1 {
+		return ErrIndexOutOfRange
+	}
+	if index == last+1 {
+		return nil
+	}
+	if index <= first && first > 1 {
 		return ErrIndexOutOfRange
 	}
 
 	var payload [8]byte
 	binary.BigEndian.PutUint64(payload[:], uint64(index))
-	rec, _ := encodeWALRecord(walRecTruncateSuffix, gs.groupID, payload[:])
+	rec, _, err := encodeWALRecord(walRecTruncateSuffix, gs.groupID, payload[:])
+	if err != nil {
+		return err
+	}
 
 	req := &walWriteReq{
 		records:       [][]byte{rec},
@@ -1068,7 +1201,7 @@ func (gs *groupStorage) TruncateLogPrefix(ctx context.Context, index types.Index
 		return err
 	}
 	if gs.wal.closed.Load() {
-		return ErrStorageIO
+		return ErrStorageClosed
 	}
 
 	gs.state.writeMu.Lock()
@@ -1079,16 +1212,22 @@ func (gs *groupStorage) TruncateLogPrefix(ctx context.Context, index types.Index
 	last := gs.state.lastLogIndex
 	gs.state.mu.RUnlock()
 
-	if first == 0 || index < first {
+	if index <= first {
+		return nil
+	}
+	if index > last+1 {
 		return ErrIndexOutOfRange
 	}
-	if index == first {
+	if first == 0 {
 		return nil
 	}
 
 	var payload [8]byte
 	binary.BigEndian.PutUint64(payload[:], uint64(index))
-	rec, _ := encodeWALRecord(walRecTruncatePrefix, gs.groupID, payload[:])
+	rec, _, err := encodeWALRecord(walRecTruncatePrefix, gs.groupID, payload[:])
+	if err != nil {
+		return err
+	}
 
 	req := &walWriteReq{
 		records:       [][]byte{rec},
@@ -1118,7 +1257,13 @@ func (gs *groupStorage) ResetLog(ctx context.Context, entry types.LogEntry) erro
 		return err
 	}
 	if gs.wal.closed.Load() {
-		return ErrStorageIO
+		return ErrStorageClosed
+	}
+	if entry.Index == 0 {
+		return ErrIndexOutOfRange
+	}
+	if uint64(len(entry.Command)) > math.MaxUint32 {
+		return fmt.Errorf("%w: command length %d exceeds maximum %d", ErrStorageIO, len(entry.Command), uint64(math.MaxUint32))
 	}
 
 	gs.state.writeMu.Lock()
@@ -1130,7 +1275,10 @@ func (gs *groupStorage) ResetLog(ctx context.Context, entry types.LogEntry) erro
 	binary.BigEndian.PutUint32(payload[16:20], uint32(len(entry.Command)))
 	copy(payload[20:], entry.Command)
 
-	rec, payloadStart := encodeWALRecord(walRecResetLog, gs.groupID, payload)
+	rec, payloadStart, err := encodeWALRecord(walRecResetLog, gs.groupID, payload)
+	if err != nil {
+		return err
+	}
 	req := &walWriteReq{
 		records:       [][]byte{rec},
 		relCmdOffsets: []int64{payloadStart + 20},
@@ -1156,7 +1304,7 @@ func (gs *groupStorage) ResetLog(ctx context.Context, entry types.LogEntry) erro
 }
 
 func (gs *groupStorage) groupSnapDir() string {
-	return filepath.Join(gs.wal.snapDir, sanitizeGroupID(gs.groupID))
+	return filepath.Join(gs.wal.snapDir, groupSnapDirName(gs.groupID))
 }
 
 // SaveSnapshot atomically commits a snapshot inside a versioned directory and updates
@@ -1165,9 +1313,10 @@ func (gs *groupStorage) SaveSnapshot(ctx context.Context, metadata types.Snapsho
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if gs.wal.closed.Load() {
-		return ErrStorageIO
+	if !gs.wal.beginOp() {
+		return ErrStorageClosed
 	}
+	defer gs.wal.endOp()
 
 	gs.state.snapshotMu.Lock()
 	defer gs.state.snapshotMu.Unlock()
@@ -1176,15 +1325,18 @@ func (gs *groupStorage) SaveSnapshot(ctx context.Context, metadata types.Snapsho
 	if err := os.MkdirAll(groupDir, ownRWXOthRX); err != nil {
 		return fmt.Errorf("%w: mkdir snapshot dir: %v", ErrStorageIO, err)
 	}
+	if err := syncDir(gs.wal.snapDir); err != nil {
+		return fmt.Errorf("%w: sync snapshots root dir: %v", ErrStorageIO, err)
+	}
 
 	seq := gs.wal.snapSeq.Add(1)
-	verName := fmt.Sprintf("snap-%020d-%020d-%010d", metadata.LastIncludedIndex, metadata.LastIncludedTerm, seq)
-	tmpDir := filepath.Join(groupDir, fmt.Sprintf("tmp-%010d", seq))
-	verDir := filepath.Join(groupDir, verName)
-
-	if err := os.MkdirAll(tmpDir, ownRWXOthRX); err != nil {
+	tmpDir, err := os.MkdirTemp(groupDir, "tmp-*")
+	if err != nil {
 		return fmt.Errorf("%w: mkdir temp snapshot dir: %v", ErrStorageIO, err)
 	}
+	uniqueTag := strings.TrimPrefix(filepath.Base(tmpDir), "tmp-")
+	verName := fmt.Sprintf("snap-%020d-%020d-%s-%010d", metadata.LastIncludedIndex, metadata.LastIncludedTerm, uniqueTag, seq)
+	verDir := filepath.Join(groupDir, verName)
 
 	env := snapshotEnvelope{
 		Metadata:  metadata,
@@ -1250,9 +1402,10 @@ func (gs *groupStorage) LoadSnapshot(ctx context.Context) (types.SnapshotMetadat
 	if err := ctx.Err(); err != nil {
 		return types.SnapshotMetadata{}, nil, err
 	}
-	if gs.wal.closed.Load() {
-		return types.SnapshotMetadata{}, nil, ErrStorageIO
+	if !gs.wal.beginOp() {
+		return types.SnapshotMetadata{}, nil, ErrStorageClosed
 	}
+	defer gs.wal.endOp()
 
 	gs.state.snapshotMu.RLock()
 	defer gs.state.snapshotMu.RUnlock()

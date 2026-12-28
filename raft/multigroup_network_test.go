@@ -191,3 +191,132 @@ func TestMultiGroupNetworkManager_RoutesByGroupID(t *testing.T) {
 		t.Fatalf("expected ErrShuttingDown on ResetConnection after Stop, got %v", err)
 	}
 }
+
+type errRPCHandler struct {
+	err error
+}
+
+func (h *errRPCHandler) RequestVote(context.Context, *types.RequestVoteArgs) (*types.RequestVoteReply, error) {
+	return nil, h.err
+}
+func (h *errRPCHandler) AppendEntries(context.Context, *types.AppendEntriesArgs) (*types.AppendEntriesReply, error) {
+	return nil, h.err
+}
+func (h *errRPCHandler) InstallSnapshot(context.Context, *types.InstallSnapshotArgs) (*types.InstallSnapshotReply, error) {
+	return nil, h.err
+}
+
+func TestMultiGroupNetworkManager_ForGroupPanicsOnEmpty(t *testing.T) {
+	var shutdown atomic.Bool
+	nm, err := NewMultiGroupGRPCNetworkManager(
+		"node-1",
+		"127.0.0.1:0",
+		nil,
+		&shutdown,
+		logger.NewNoOpLogger(),
+		NewNoOpMetrics(),
+		NewStandardClock(),
+		DefaultGRPCNetworkManagerOptions(),
+	)
+	if err != nil {
+		t.Fatalf("NewMultiGroupGRPCNetworkManager failed: %v", err)
+	}
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected ForGroup(\"\") to panic")
+		}
+	}()
+	_ = nm.ForGroup("")
+}
+
+func TestMultiGroupNetworkManager_GroupErrorsAndResetIsolation(t *testing.T) {
+	var serverShutdown atomic.Bool
+	serverNM, err := NewMultiGroupGRPCNetworkManager(
+		"node-2",
+		"127.0.0.1:0",
+		nil,
+		&serverShutdown,
+		logger.NewNoOpLogger(),
+		NewNoOpMetrics(),
+		NewStandardClock(),
+		DefaultGRPCNetworkManagerOptions(),
+	)
+	if err != nil {
+		t.Fatalf("server NewMultiGroupGRPCNetworkManager failed: %v", err)
+	}
+	if err := serverNM.RegisterGroup("ok", &recordingRPCHandler{voteTerm: 7}); err != nil {
+		t.Fatalf("RegisterGroup ok failed: %v", err)
+	}
+	if err := serverNM.RegisterGroup("stopping", &errRPCHandler{err: ErrShuttingDown}); err != nil {
+		t.Fatalf("RegisterGroup stopping failed: %v", err)
+	}
+	if err := serverNM.Start(); err != nil {
+		t.Fatalf("server Start failed: %v", err)
+	}
+	defer func() {
+		serverShutdown.Store(true)
+		_ = serverNM.Stop()
+	}()
+
+	var clientShutdown atomic.Bool
+	clientNM, err := NewMultiGroupGRPCNetworkManager(
+		"node-1",
+		"127.0.0.1:0",
+		map[types.NodeID]PeerConfig{"node-2": {Address: serverNM.LocalAddr()}},
+		&clientShutdown,
+		logger.NewNoOpLogger(),
+		NewNoOpMetrics(),
+		NewStandardClock(),
+		DefaultGRPCNetworkManagerOptions(),
+	)
+	if err != nil {
+		t.Fatalf("client NewMultiGroupGRPCNetworkManager failed: %v", err)
+	}
+	if err := clientNM.Start(); err != nil {
+		t.Fatalf("client Start failed: %v", err)
+	}
+	defer func() {
+		clientShutdown.Store(true)
+		_ = clientNM.Stop()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	okAdapter := clientNM.ForGroup("ok")
+	if _, err := okAdapter.SendRequestVote(ctx, "node-2", &types.RequestVoteArgs{Term: 1, CandidateID: "node-1"}); err != nil {
+		t.Fatalf("initial ok RPC failed: %v", err)
+	}
+
+	// Per-group ResetConnection must be a no-op and keep the shared connection intact.
+	if err := okAdapter.ResetConnection(ctx, "node-2"); err != nil {
+		t.Fatalf("expected no-op ResetConnection to return nil, got %v", err)
+	}
+	st, err := clientNM.PeerStatus("node-2")
+	if err != nil || !st.Connected {
+		t.Fatalf("expected peer to remain connected after no-op ResetConnection, got %+v err=%v", st, err)
+	}
+
+	// Group-level NotFound error must not mark the shared peer connection unhealthy.
+	missingAdapter := clientNM.ForGroup("missing")
+	if _, err := missingAdapter.SendRequestVote(ctx, "node-2", &types.RequestVoteArgs{Term: 1, CandidateID: "node-1"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for missing group, got %v", err)
+	}
+	st, err = clientNM.PeerStatus("node-2")
+	if err != nil || !st.Connected {
+		t.Fatalf("expected peer to remain connected after NotFound group error, got %+v err=%v", st, err)
+	}
+
+	// ErrShuttingDown from a single stopping group must map to codes.Aborted / ErrShuttingDown.
+	stoppingAdapter := clientNM.ForGroup("stopping")
+	if _, err := stoppingAdapter.SendRequestVote(ctx, "node-2", &types.RequestVoteArgs{Term: 1, CandidateID: "node-1"}); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown for stopping group RequestVote, got %v", err)
+	}
+	if _, err := stoppingAdapter.SendAppendEntries(ctx, "node-2", &types.AppendEntriesArgs{Term: 1, LeaderID: "node-1"}); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown for stopping group AppendEntries, got %v", err)
+	}
+	if _, err := stoppingAdapter.SendInstallSnapshot(ctx, "node-2", &types.InstallSnapshotArgs{Term: 1, LeaderID: "node-1"}); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown for stopping group InstallSnapshot, got %v", err)
+	}
+}

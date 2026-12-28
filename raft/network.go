@@ -102,11 +102,12 @@ type gRPCNetworkManager struct {
 
 // peerConnection encapsulates the state for a gRPC connection to a single Raft peer.
 type peerConnection struct {
-	mu         sync.Mutex // Protects conn, client, lastError, and lastActive
+	mu         sync.Mutex // Protects conn, client, gen, lastError, and lastActive
 	id         types.NodeID
 	addr       string
 	client     proto.RaftClient
 	conn       *grpc.ClientConn
+	gen        uint64
 	pendingOps atomic.Int32
 	lastError  error
 	lastActive time.Time
@@ -121,28 +122,49 @@ func (c *peerConnection) hasConn() bool {
 	return c.conn != nil
 }
 
-// rpcClient returns the current gRPC client, which a reconnect can replace.
-func (c *peerConnection) rpcClient() proto.RaftClient {
+// rpcClient returns the current gRPC client and connection generation, which a reconnect can replace.
+func (c *peerConnection) rpcClient() (proto.RaftClient, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.client
+	return c.client, c.gen
 }
 
-// recordSuccess marks the connection healthy after a successful RPC.
-func (c *peerConnection) recordSuccess(now time.Time) {
+// recordSuccess marks the connection healthy after a successful RPC for the matching generation.
+func (c *peerConnection) recordSuccess(now time.Time, gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
 	c.lastActive = now
 	c.lastError = nil
 	c.connected.Store(true)
 }
 
-// recordFailure marks the connection unhealthy after a failed RPC.
-func (c *peerConnection) recordFailure(err error) {
+// recordFailure marks the connection unhealthy after a transport failure for the matching generation.
+func (c *peerConnection) recordFailure(err error, gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
 	c.lastError = err
 	c.connected.Store(false)
+}
+
+// isTransportError reports whether err indicates a peer/transport issue rather than a
+// group-level application or routing error.
+func isTransportError(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.NotFound, codes.InvalidArgument, codes.FailedPrecondition, codes.AlreadyExists:
+		return false
+	default:
+		return true
+	}
 }
 
 // GRPCNetworkManagerOptions configures a gRPCNetworkManager.
@@ -272,6 +294,7 @@ func newGRPCNetworkManagerInternal(
 	if clock == nil {
 		return nil, errors.New("clock cannot be nil")
 	}
+	peersCopy := make(map[types.NodeID]PeerConfig, len(peers))
 	for peerID, peerCfg := range peers {
 		if peerID == "" {
 			return nil, errors.New("peer ID cannot be empty")
@@ -290,6 +313,7 @@ func newGRPCNetworkManagerInternal(
 				addr,
 			)
 		}
+		peersCopy[peerID] = peerCfg
 	}
 
 	defaults := DefaultGRPCNetworkManagerOptions()
@@ -352,7 +376,7 @@ func newGRPCNetworkManagerInternal(
 		metrics:       metrics,
 		clock:         clock,
 		opts:          opts,
-		peers:         peers,
+		peers:         peersCopy,
 		peerClients:   make(map[types.NodeID]*peerConnection),
 		server:        server,
 		serverReady:   make(chan struct{}),
@@ -396,6 +420,9 @@ func (nm *gRPCNetworkManager) UnregisterGroup(groupID string) {
 
 // ForGroup returns a per-group NetworkManager adapter that stamps groupID on outgoing RPCs.
 func (nm *gRPCNetworkManager) ForGroup(groupID string) NetworkManager {
+	if groupID == "" {
+		panic("raft: ForGroup requires a non-empty groupID")
+	}
 	return &groupNetworkManager{
 		nm:      nm,
 		groupID: groupID,
@@ -447,8 +474,12 @@ func (g *groupNetworkManager) LocalAddr() string {
 	return g.nm.LocalAddr()
 }
 
-func (g *groupNetworkManager) ResetConnection(ctx context.Context, peerID types.NodeID) error {
-	return g.nm.ResetConnection(ctx, peerID)
+func (g *groupNetworkManager) ResetConnection(_ context.Context, _ types.NodeID) error {
+	if g.nm.isShutdown.Load() {
+		return ErrShuttingDown
+	}
+	// No-op: the shared peer connection is owned by MultiGroupNetworkManager.
+	return nil
 }
 
 // Start initializes the network manager by starting its local gRPC server.
@@ -460,14 +491,19 @@ func (nm *gRPCNetworkManager) Start() error {
 		return ErrShuttingDown
 	}
 
-	if nm.serverStarted.Load() {
+	if !nm.serverStarted.CompareAndSwap(false, true) {
 		nm.logger.Warnw("Start called but server already started")
 		return nil
 	}
 
-	if nm.listener == nil {
-		l, err := net.Listen("tcp", nm.localAddr)
+	nm.mu.Lock()
+	l := nm.listener
+	nm.mu.Unlock()
+	if l == nil {
+		var err error
+		l, err = net.Listen("tcp", nm.localAddr)
 		if err != nil {
+			nm.serverStarted.Store(false)
 			nm.logger.Errorw(
 				"Failed to listen on local address",
 				"address",
@@ -477,18 +513,19 @@ func (nm *gRPCNetworkManager) Start() error {
 			)
 			return fmt.Errorf("failed to listen on %s: %w", nm.localAddr, err)
 		}
+		nm.mu.Lock()
 		nm.listener = l
+		nm.mu.Unlock()
 	}
 
-	actualAddr := nm.listener.Addr().String()
+	actualAddr := l.Addr().String()
 	nm.logger.Infow("gRPC server listener started", "address", actualAddr)
 
 	go func() {
 		nm.logger.Infow("gRPC server starting to serve requests", "address", actualAddr)
-		nm.serverStarted.Store(true)
 		close(nm.serverReady)
 
-		if err := nm.server.Serve(nm.listener); err != nil {
+		if err := nm.server.Serve(l); err != nil {
 			if !nm.isShutdown.Load() && !errors.Is(err, grpc.ErrServerStopped) &&
 				!errors.Is(err, net.ErrClosed) {
 				nm.logger.Errorw(
@@ -506,7 +543,7 @@ func (nm *gRPCNetworkManager) Start() error {
 	case <-nm.serverReady:
 		nm.logger.Infow("gRPC server goroutine is running", "address", actualAddr)
 	case <-nm.clock.After(nm.opts.ServerStartTimeout):
-		_ = nm.listener.Close()
+		_ = l.Close()
 		return fmt.Errorf(
 			"timeout waiting for gRPC server to start listening after %v",
 			nm.opts.ServerStartTimeout,
@@ -534,10 +571,13 @@ func (nm *gRPCNetworkManager) stopInternal() error {
 		nm.isShutdown.Store(true)
 	}
 
-	if nm.listener != nil {
-		addr := nm.listener.Addr().String()
+	nm.mu.RLock()
+	l := nm.listener
+	nm.mu.RUnlock()
+	if l != nil {
+		addr := l.Addr().String()
 		nm.logger.Debugw("Closing server listener", "address", addr)
-		if cerr := nm.listener.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+		if cerr := l.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
 			nm.logger.Warnw("Error closing listener", "address", addr, "error", cerr)
 		}
 	}
@@ -633,6 +673,8 @@ func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
 
 	nm.logger.Debugw(
 		"Sending RequestVote RPC",
+		"group_id",
+		groupID,
 		"target",
 		target,
 		"term",
@@ -641,7 +683,8 @@ func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
 		args.IsPreVote,
 	)
 
-	resp, err := client.rpcClient().RequestVote(ctx, req)
+	rpcClient, gen := client.rpcClient()
+	resp, err := rpcClient.RequestVote(ctx, req)
 	latency := nm.clock.Since(startTime)
 	nm.metrics.ObserveHistogram(
 		"grpc_client_rpc_latency_seconds",
@@ -655,6 +698,8 @@ func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
 	if err != nil {
 		nm.logger.Debugw(
 			"RequestVote RPC failed",
+			"group_id",
+			groupID,
 			"target",
 			target,
 			"term",
@@ -664,7 +709,9 @@ func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
 			"latency",
 			latency,
 		)
-		client.recordFailure(err)
+		if isTransportError(err) {
+			client.recordFailure(err, gen)
+		}
 		nm.metrics.IncCounter(
 			"grpc_client_rpc_failures_total",
 			"rpc",
@@ -675,7 +722,7 @@ func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
 		return nil, formatGRPCError(err)
 	}
 
-	client.recordSuccess(nm.clock.Now())
+	client.recordSuccess(nm.clock.Now(), gen)
 
 	reply := &types.RequestVoteReply{
 		Term:        types.Term(resp.Term),
@@ -768,6 +815,8 @@ func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
 	if !isHeartbeat {
 		nm.logger.Debugw(
 			"Sending AppendEntries RPC",
+			"group_id",
+			groupID,
 			"target",
 			target,
 			"term",
@@ -780,10 +829,11 @@ func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
 			args.PrevLogTerm,
 		)
 	} else {
-		nm.logger.Debugw("Sending Heartbeat", "target", target, "term", args.Term, "prev_idx", args.PrevLogIndex, "prev_term", args.PrevLogTerm)
+		nm.logger.Debugw("Sending Heartbeat", "group_id", groupID, "target", target, "term", args.Term, "prev_idx", args.PrevLogIndex, "prev_term", args.PrevLogTerm)
 	}
 
-	resp, err := client.rpcClient().AppendEntries(ctx, req)
+	rpcClient, gen := client.rpcClient()
+	resp, err := rpcClient.AppendEntries(ctx, req)
 	latency := nm.clock.Since(startTime)
 	nm.metrics.ObserveHistogram(
 		"grpc_client_rpc_latency_seconds",
@@ -801,6 +851,8 @@ func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
 		}
 		logLevel(
 			rpcType+" RPC failed",
+			"group_id",
+			groupID,
 			"target",
 			target,
 			"term",
@@ -810,7 +862,9 @@ func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
 			"latency",
 			latency,
 		)
-		client.recordFailure(err)
+		if isTransportError(err) {
+			client.recordFailure(err, gen)
+		}
 		nm.metrics.IncCounter(
 			"grpc_client_rpc_failures_total",
 			"rpc",
@@ -821,7 +875,7 @@ func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
 		return nil, formatGRPCError(err)
 	}
 
-	client.recordSuccess(nm.clock.Now())
+	client.recordSuccess(nm.clock.Now(), gen)
 
 	reply := &types.AppendEntriesReply{
 		Term:          types.Term(resp.Term),
@@ -927,6 +981,8 @@ func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
 
 	nm.logger.Infow(
 		"Sending InstallSnapshot RPC",
+		"group_id",
+		groupID,
 		"target",
 		target,
 		"term",
@@ -939,7 +995,8 @@ func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
 		dataSize,
 	)
 
-	resp, err := client.rpcClient().InstallSnapshot(ctx, req)
+	rpcClient, gen := client.rpcClient()
+	resp, err := rpcClient.InstallSnapshot(ctx, req)
 	latency := nm.clock.Since(startTime)
 	nm.metrics.ObserveHistogram(
 		"grpc_client_rpc_latency_seconds",
@@ -953,6 +1010,8 @@ func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
 	if err != nil {
 		nm.logger.Warnw(
 			"InstallSnapshot RPC failed",
+			"group_id",
+			groupID,
 			"target",
 			target,
 			"term",
@@ -962,7 +1021,9 @@ func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
 			"latency",
 			latency,
 		)
-		client.recordFailure(err)
+		if isTransportError(err) {
+			client.recordFailure(err, gen)
+		}
 		nm.metrics.IncCounter(
 			"grpc_client_rpc_failures_total",
 			"rpc",
@@ -973,7 +1034,7 @@ func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
 		return nil, formatGRPCError(err)
 	}
 
-	client.recordSuccess(nm.clock.Now())
+	client.recordSuccess(nm.clock.Now(), gen)
 
 	reply := &types.InstallSnapshotReply{
 		Term: types.Term(resp.Term),
@@ -1039,8 +1100,11 @@ func (nm *gRPCNetworkManager) PeerStatus(peer types.NodeID) (types.PeerConnectio
 
 // LocalAddr returns the network address the manager's server is listening on.
 func (nm *gRPCNetworkManager) LocalAddr() string {
-	if nm.listener != nil {
-		return nm.listener.Addr().String()
+	nm.mu.RLock()
+	l := nm.listener
+	nm.mu.RUnlock()
+	if l != nil {
+		return l.Addr().String()
 	}
 	return nm.localAddr
 }
@@ -1149,6 +1213,9 @@ func (h *grpcServerHandler) RequestVote(
 		)
 		h.nm.metrics.IncCounter("grpc_server_rpc_handler_errors_total", "rpc", rpc)
 
+		if errors.Is(err, ErrShuttingDown) {
+			return nil, status.Error(codes.Aborted, "raft group shutting down")
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.Error(codes.DeadlineExceeded, "handler deadline exceeded")
 		}
@@ -1245,7 +1312,7 @@ func (h *grpcServerHandler) AppendEntries(
 		LeaderCommit: types.Index(req.LeaderCommit),
 	}
 
-	logFields := []any{"rpc", rpcType, "from", args.LeaderID, "term", args.Term}
+	logFields := []any{"rpc", rpcType, "group_id", req.GroupId, "from", args.LeaderID, "term", args.Term}
 	if !isHeartbeat {
 		logFields = append(logFields,
 			"entries_count", len(entries), "prev_log_index", args.PrevLogIndex,
@@ -1289,6 +1356,9 @@ func (h *grpcServerHandler) AppendEntries(
 		)
 		h.nm.metrics.IncCounter("grpc_server_rpc_handler_errors_total", "rpc", rpcType)
 
+		if errors.Is(err, ErrShuttingDown) {
+			return nil, status.Error(codes.Aborted, "raft group shutting down")
+		}
 		if s, ok := status.FromError(err); ok {
 			return nil, s.Err()
 		}
@@ -1367,6 +1437,8 @@ func (h *grpcServerHandler) InstallSnapshot(
 		"Received RPC",
 		"rpc",
 		rpc,
+		"group_id",
+		req.GroupId,
 		"from",
 		args.LeaderID,
 		"term",
@@ -1396,6 +1468,9 @@ func (h *grpcServerHandler) InstallSnapshot(
 			args.LeaderID,
 		)
 		h.nm.metrics.IncCounter("grpc_server_rpc_handler_errors_total", "rpc", rpc)
+		if errors.Is(err, ErrShuttingDown) {
+			return nil, status.Error(codes.Aborted, "raft group shutting down")
+		}
 		if s, ok := status.FromError(err); ok {
 			return nil, s.Err()
 		}
@@ -1549,6 +1624,7 @@ func (nm *gRPCNetworkManager) connectToPeerLocked(
 
 	client.conn = conn
 	client.client = proto.NewRaftClient(conn)
+	client.gen++
 	client.connected.Store(true)
 	client.lastError = nil
 	client.lastActive = nm.clock.Now()

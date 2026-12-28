@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,5 +111,131 @@ func TestMultiRaftEngine_RegistrationAndTicking(t *testing.T) {
 	// Calling Start after Stop must fail with ErrShuttingDown.
 	if err := engine.Start(); !errors.Is(err, ErrShuttingDown) {
 		t.Fatalf("expected ErrShuttingDown after Stop, got %v", err)
+	}
+}
+
+type orderedTickRaft struct {
+	stubTickRaft
+	id     string
+	mu     *sync.Mutex
+	order  *[]string
+	active atomic.Int32
+	maxAct atomic.Int32
+	delay  time.Duration
+}
+
+func (o *orderedTickRaft) Tick(context.Context) {
+	cur := o.active.Add(1)
+	for {
+		prev := o.maxAct.Load()
+		if cur <= prev || o.maxAct.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer o.active.Add(-1)
+
+	if o.delay > 0 {
+		time.Sleep(o.delay)
+	}
+	o.ticks.Add(1)
+	if o.mu != nil && o.order != nil {
+		o.mu.Lock()
+		*o.order = append(*o.order, o.id)
+		o.mu.Unlock()
+	}
+}
+
+func TestMultiRaftEngine_ConcurrentStartStop(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		opts := DefaultMultiRaftEngineOptions()
+		opts.TickInterval = time.Millisecond
+		opts.WorkerCount = 4
+		engine := NewMultiRaftEngine(opts)
+		_ = engine.RegisterGroup("g1", &stubTickRaft{})
+		_ = engine.RegisterGroup("g2", &stubTickRaft{})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = engine.Start()
+		}()
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := engine.Stop(ctx); err != nil {
+				t.Errorf("Stop failed: %v", err)
+			}
+		}()
+		wg.Wait()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = engine.Stop(ctx)
+		cancel()
+	}
+}
+
+func TestMultiRaftEngine_NoOverlappingGroupTicks(t *testing.T) {
+	opts := DefaultMultiRaftEngineOptions()
+	opts.TickInterval = 5 * time.Millisecond
+	opts.WorkerCount = 4
+	engine := NewMultiRaftEngine(opts)
+
+	slow := &orderedTickRaft{delay: 30 * time.Millisecond}
+	fast := &orderedTickRaft{}
+	if err := engine.RegisterGroup("slow", slow); err != nil {
+		t.Fatalf("RegisterGroup slow failed: %v", err)
+	}
+	if err := engine.RegisterGroup("fast", fast); err != nil {
+		t.Fatalf("RegisterGroup fast failed: %v", err)
+	}
+
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if slow.ticks.Load() >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := engine.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+
+	if slow.ticks.Load() < 3 {
+		t.Fatalf("expected slow node to tick >= 3 times, got %d", slow.ticks.Load())
+	}
+	if slow.maxAct.Load() > 1 {
+		t.Fatalf("expected no overlapping ticks for slow node, max concurrent=%d", slow.maxAct.Load())
+	}
+}
+
+func TestMultiRaftEngine_TickOnceDeterministicAndContextAware(t *testing.T) {
+	engine := NewMultiRaftEngine(DefaultMultiRaftEngineOptions())
+	var mu sync.Mutex
+	var order []string
+	for _, id := range []string{"c", "a", "b"} {
+		if err := engine.RegisterGroup(id, &orderedTickRaft{id: id, mu: &mu, order: &order}); err != nil {
+			t.Fatalf("RegisterGroup %s failed: %v", id, err)
+		}
+	}
+
+	engine.TickOnce(context.Background())
+	want := []string{"a", "b", "c"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("TickOnce order mismatch: got %v, want %v", order, want)
+	}
+
+	order = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	engine.TickOnce(ctx)
+	if len(order) != 0 {
+		t.Fatalf("expected canceled TickOnce to skip ticks, got %v", order)
 	}
 }

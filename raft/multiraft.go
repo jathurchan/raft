@@ -45,13 +45,19 @@ type MultiRaftEngine struct {
 	mu     sync.RWMutex
 	groups map[string]Raft
 
-	started atomic.Bool
-	stopped atomic.Bool
+	lifecycleMu  sync.Mutex
+	started      atomic.Bool
+	stopped      atomic.Bool
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	waitOnce     sync.Once
+	allStoppedCh chan struct{}
+	wg           sync.WaitGroup
+}
 
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
+type tickBatch struct {
+	nodes []Raft
+	wg    *sync.WaitGroup
 }
 
 // TickManager is an alias for MultiRaftEngine.
@@ -73,10 +79,10 @@ func NewMultiRaftEngine(opts MultiRaftEngineOptions) *MultiRaftEngine {
 	}
 
 	return &MultiRaftEngine{
-		opts:   opts,
-		groups: make(map[string]Raft),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		opts:         opts,
+		groups:       make(map[string]Raft),
+		stopCh:       make(chan struct{}),
+		allStoppedCh: make(chan struct{}),
 	}
 }
 
@@ -134,6 +140,9 @@ func (e *MultiRaftEngine) GroupIDs() []string {
 
 // Start launches the single shared ticker goroutine and its bounded worker pool.
 func (e *MultiRaftEngine) Start() error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+
 	if e.stopped.Load() {
 		return ErrShuttingDown
 	}
@@ -142,16 +151,24 @@ func (e *MultiRaftEngine) Start() error {
 	}
 
 	workerCount := e.opts.WorkerCount
-	workCh := make(chan []Raft, workerCount)
+	workCh := make(chan tickBatch, workerCount)
 
 	for i := 0; i < workerCount; i++ {
 		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
-			for batch := range workCh {
-				for _, node := range batch {
-					node.Tick(context.Background())
-				}
+			for item := range workCh {
+				func() {
+					defer item.wg.Done()
+					for _, node := range item.nodes {
+						select {
+						case <-e.stopCh:
+							return
+						default:
+						}
+						node.Tick(context.Background())
+					}
+				}()
 			}
 		}()
 	}
@@ -166,10 +183,9 @@ func (e *MultiRaftEngine) Start() error {
 	return nil
 }
 
-func (e *MultiRaftEngine) runTicker(workCh chan<- []Raft, workerCount int) {
+func (e *MultiRaftEngine) runTicker(workCh chan<- tickBatch, workerCount int) {
 	defer func() {
 		close(workCh)
-		close(e.doneCh)
 		e.wg.Done()
 	}()
 
@@ -181,7 +197,7 @@ func (e *MultiRaftEngine) runTicker(workCh chan<- []Raft, workerCount int) {
 		case <-e.stopCh:
 			return
 		case <-ticker.C:
-			nodes := e.snapshotNodes()
+			nodes := e.snapshotNodesSorted()
 			if len(nodes) == 0 {
 				continue
 			}
@@ -194,43 +210,67 @@ func (e *MultiRaftEngine) runTicker(workCh chan<- []Raft, workerCount int) {
 				buckets[b] = append(buckets[b], n)
 			}
 
+			var waveWg sync.WaitGroup
 			for _, bucket := range buckets {
+				waveWg.Add(1)
 				select {
-				case workCh <- bucket:
+				case workCh <- tickBatch{nodes: bucket, wg: &waveWg}:
 				case <-e.stopCh:
+					waveWg.Done()
+					waveWg.Wait()
 					return
 				}
+			}
+
+			// Wait for the current wave to complete before starting the next so a
+			// single Raft group is never ticked concurrently or back-to-back.
+			waveWg.Wait()
+			select {
+			case <-e.stopCh:
+				return
+			default:
 			}
 		}
 	}
 }
 
-// TickOnce synchronously ticks all registered groups once. Useful for deterministic testing.
+// TickOnce synchronously ticks all registered groups once in sorted group ID order.
+// Useful for deterministic testing.
 func (e *MultiRaftEngine) TickOnce(ctx context.Context) {
-	nodes := e.snapshotNodes()
+	nodes := e.snapshotNodesSorted()
 	for _, n := range nodes {
+		if ctx.Err() != nil {
+			return
+		}
 		n.Tick(ctx)
 	}
 }
 
-func (e *MultiRaftEngine) snapshotNodes() []Raft {
+func (e *MultiRaftEngine) snapshotNodesSorted() []Raft {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	if len(e.groups) == 0 {
 		return nil
 	}
-	nodes := make([]Raft, 0, len(e.groups))
-	for _, n := range e.groups {
-		nodes = append(nodes, n)
+	ids := make([]string, 0, len(e.groups))
+	for id := range e.groups {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	nodes := make([]Raft, len(ids))
+	for i, id := range ids {
+		nodes[i] = e.groups[id]
 	}
 	return nodes
 }
 
 // Stop gracefully shuts down the ticker goroutine and waits for workers to finish.
 func (e *MultiRaftEngine) Stop(ctx context.Context) error {
+	e.lifecycleMu.Lock()
 	e.stopped.Store(true)
 	if !e.started.Load() {
+		e.lifecycleMu.Unlock()
 		return nil
 	}
 
@@ -238,14 +278,16 @@ func (e *MultiRaftEngine) Stop(ctx context.Context) error {
 		close(e.stopCh)
 	})
 
-	waitCh := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(waitCh)
-	}()
+	e.waitOnce.Do(func() {
+		go func() {
+			e.wg.Wait()
+			close(e.allStoppedCh)
+		}()
+	})
+	e.lifecycleMu.Unlock()
 
 	select {
-	case <-waitCh:
+	case <-e.allStoppedCh:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
