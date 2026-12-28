@@ -78,7 +78,11 @@ type gRPCNetworkManager struct {
 
 	id         types.NodeID // ID of the local node
 	localAddr  string       // Address the local gRPC server listens on
-	rpcHandler RPCHandler   // Handler for incoming Raft RPCs
+	rpcHandler RPCHandler   // Handler for incoming Raft RPCs (single-group mode)
+
+	multiGroup    bool
+	groupMu       sync.RWMutex
+	groupHandlers map[string]RPCHandler
 
 	logger  logger.Logger
 	metrics Metrics
@@ -183,14 +187,77 @@ func NewGRPCNetworkManager(
 	clock Clock,
 	opts GRPCNetworkManagerOptions,
 ) (*gRPCNetworkManager, error) {
+	if rpcHandler == nil {
+		return nil, errors.New("RPC handler cannot be nil")
+	}
+	return newGRPCNetworkManagerInternal(
+		id,
+		addr,
+		peers,
+		rpcHandler,
+		false,
+		isShutdown,
+		logger,
+		metrics,
+		clock,
+		opts,
+	)
+}
+
+// MultiGroupNetworkManager multiplexes multiple Raft groups over a single gRPC server
+// and a shared pool of peer gRPC connections.
+type MultiGroupNetworkManager struct {
+	*gRPCNetworkManager
+}
+
+// NewMultiGroupGRPCNetworkManager creates a new MultiGroupNetworkManager that listens on a single
+// gRPC port, shares a single grpc.ClientConn pool per peer, and demultiplexes incoming RPCs
+// by group_id.
+func NewMultiGroupGRPCNetworkManager(
+	id types.NodeID,
+	listenAddr string,
+	peers map[types.NodeID]PeerConfig,
+	isShutdown *atomic.Bool,
+	lg logger.Logger,
+	metrics Metrics,
+	clock Clock,
+	opts GRPCNetworkManagerOptions,
+) (*MultiGroupNetworkManager, error) {
+	nm, err := newGRPCNetworkManagerInternal(
+		id,
+		listenAddr,
+		peers,
+		nil,
+		true,
+		isShutdown,
+		lg,
+		metrics,
+		clock,
+		opts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &MultiGroupNetworkManager{gRPCNetworkManager: nm}, nil
+}
+
+func newGRPCNetworkManagerInternal(
+	id types.NodeID,
+	addr string,
+	peers map[types.NodeID]PeerConfig,
+	rpcHandler RPCHandler,
+	multiGroup bool,
+	isShutdown *atomic.Bool,
+	logger logger.Logger,
+	metrics Metrics,
+	clock Clock,
+	opts GRPCNetworkManagerOptions,
+) (*gRPCNetworkManager, error) {
 	if id == "" {
 		return nil, errors.New("node ID cannot be empty")
 	}
 	if addr == "" {
 		return nil, errors.New("local address cannot be empty")
-	}
-	if rpcHandler == nil {
-		return nil, errors.New("RPC handler cannot be nil")
 	}
 	if isShutdown == nil {
 		return nil, errors.New("shutdown flag cannot be nil")
@@ -275,18 +342,20 @@ func NewGRPCNetworkManager(
 	)
 
 	nm := &gRPCNetworkManager{
-		id:          id,
-		localAddr:   addr,
-		rpcHandler:  rpcHandler,
-		isShutdown:  isShutdown,
-		logger:      logger.WithComponent("network"),
-		metrics:     metrics,
-		clock:       clock,
-		opts:        opts,
-		peers:       peers,
-		peerClients: make(map[types.NodeID]*peerConnection),
-		server:      server,
-		serverReady: make(chan struct{}),
+		id:            id,
+		localAddr:     addr,
+		rpcHandler:    rpcHandler,
+		multiGroup:    multiGroup,
+		groupHandlers: make(map[string]RPCHandler),
+		isShutdown:    isShutdown,
+		logger:        logger.WithComponent("network"),
+		metrics:       metrics,
+		clock:         clock,
+		opts:          opts,
+		peers:         peers,
+		peerClients:   make(map[types.NodeID]*peerConnection),
+		server:        server,
+		serverReady:   make(chan struct{}),
 	}
 
 	proto.RegisterRaftServer(server, &grpcServerHandler{
@@ -295,8 +364,91 @@ func NewGRPCNetworkManager(
 		logger:     logger.WithComponent("grpc-server"),
 	})
 
-	nm.logger.Infow("gRPC Network Manager created", "id", id, "address", addr, "options", opts)
+	nm.logger.Infow("gRPC Network Manager created", "id", id, "address", addr, "multi_group", multiGroup, "options", opts)
 	return nm, nil
+}
+
+// RegisterGroup registers an RPCHandler (such as a raft.Raft instance) for the given groupID.
+func (nm *gRPCNetworkManager) RegisterGroup(groupID string, handler RPCHandler) error {
+	if groupID == "" {
+		return errors.New("group ID cannot be empty")
+	}
+	if handler == nil {
+		return errors.New("RPC handler cannot be nil")
+	}
+
+	nm.groupMu.Lock()
+	defer nm.groupMu.Unlock()
+
+	if _, exists := nm.groupHandlers[groupID]; exists {
+		return fmt.Errorf("group %q is already registered", groupID)
+	}
+	nm.groupHandlers[groupID] = handler
+	return nil
+}
+
+// UnregisterGroup removes the RPCHandler for the given groupID.
+func (nm *gRPCNetworkManager) UnregisterGroup(groupID string) {
+	nm.groupMu.Lock()
+	defer nm.groupMu.Unlock()
+	delete(nm.groupHandlers, groupID)
+}
+
+// ForGroup returns a per-group NetworkManager adapter that stamps groupID on outgoing RPCs.
+func (nm *gRPCNetworkManager) ForGroup(groupID string) NetworkManager {
+	return &groupNetworkManager{
+		nm:      nm,
+		groupID: groupID,
+	}
+}
+
+type groupNetworkManager struct {
+	nm      *gRPCNetworkManager
+	groupID string
+}
+
+func (g *groupNetworkManager) Start() error {
+	return nil
+}
+
+func (g *groupNetworkManager) Stop() error {
+	return nil
+}
+
+func (g *groupNetworkManager) SendRequestVote(
+	ctx context.Context,
+	target types.NodeID,
+	args *types.RequestVoteArgs,
+) (*types.RequestVoteReply, error) {
+	return g.nm.sendRequestVoteWithGroup(ctx, target, g.groupID, args)
+}
+
+func (g *groupNetworkManager) SendAppendEntries(
+	ctx context.Context,
+	target types.NodeID,
+	args *types.AppendEntriesArgs,
+) (*types.AppendEntriesReply, error) {
+	return g.nm.sendAppendEntriesWithGroup(ctx, target, g.groupID, args)
+}
+
+func (g *groupNetworkManager) SendInstallSnapshot(
+	ctx context.Context,
+	target types.NodeID,
+	args *types.InstallSnapshotArgs,
+) (*types.InstallSnapshotReply, error) {
+	return g.nm.sendInstallSnapshotWithGroup(ctx, target, g.groupID, args)
+}
+
+func (g *groupNetworkManager) PeerStatus(peer types.NodeID) (types.PeerConnectionStatus, error) {
+	return g.nm.PeerStatus(peer)
+}
+
+func (g *groupNetworkManager) LocalAddr() string {
+	return g.nm.LocalAddr()
+}
+
+func (g *groupNetworkManager) ResetConnection(ctx context.Context, peerID types.NodeID) error {
+	return g.nm.ResetConnection(ctx, peerID)
 }
 
 // Start initializes the network manager by starting its local gRPC server.
@@ -448,6 +600,15 @@ func (nm *gRPCNetworkManager) SendRequestVote(
 	target types.NodeID,
 	args *types.RequestVoteArgs,
 ) (*types.RequestVoteReply, error) {
+	return nm.sendRequestVoteWithGroup(ctx, target, "", args)
+}
+
+func (nm *gRPCNetworkManager) sendRequestVoteWithGroup(
+	ctx context.Context,
+	target types.NodeID,
+	groupID string,
+	args *types.RequestVoteArgs,
+) (*types.RequestVoteReply, error) {
 	if nm.isShutdown.Load() {
 		return nil, ErrShuttingDown
 	}
@@ -467,6 +628,7 @@ func (nm *gRPCNetworkManager) SendRequestVote(
 		LastLogIndex: uint64(args.LastLogIndex),
 		LastLogTerm:  uint64(args.LastLogTerm),
 		IsPreVote:    args.IsPreVote,
+		GroupId:      groupID,
 	}
 
 	nm.logger.Debugw(
@@ -550,6 +712,15 @@ func (nm *gRPCNetworkManager) SendAppendEntries(
 	target types.NodeID,
 	args *types.AppendEntriesArgs,
 ) (*types.AppendEntriesReply, error) {
+	return nm.sendAppendEntriesWithGroup(ctx, target, "", args)
+}
+
+func (nm *gRPCNetworkManager) sendAppendEntriesWithGroup(
+	ctx context.Context,
+	target types.NodeID,
+	groupID string,
+	args *types.AppendEntriesArgs,
+) (*types.AppendEntriesReply, error) {
 	if nm.isShutdown.Load() {
 		return nil, ErrShuttingDown
 	}
@@ -591,6 +762,7 @@ func (nm *gRPCNetworkManager) SendAppendEntries(
 		PrevLogTerm:  uint64(args.PrevLogTerm),
 		Entries:      entries,
 		LeaderCommit: uint64(args.LeaderCommit),
+		GroupId:      groupID,
 	}
 
 	if !isHeartbeat {
@@ -715,6 +887,15 @@ func (nm *gRPCNetworkManager) SendInstallSnapshot(
 	target types.NodeID,
 	args *types.InstallSnapshotArgs,
 ) (*types.InstallSnapshotReply, error) {
+	return nm.sendInstallSnapshotWithGroup(ctx, target, "", args)
+}
+
+func (nm *gRPCNetworkManager) sendInstallSnapshotWithGroup(
+	ctx context.Context,
+	target types.NodeID,
+	groupID string,
+	args *types.InstallSnapshotArgs,
+) (*types.InstallSnapshotReply, error) {
 	if nm.isShutdown.Load() {
 		return nil, ErrShuttingDown
 	}
@@ -740,6 +921,7 @@ func (nm *gRPCNetworkManager) SendInstallSnapshot(
 		Data:              args.Data,
 		Offset:            args.Offset,
 		MoreChunks:        args.MoreChunks,
+		GroupId:           groupID,
 	}
 	dataSize := len(args.Data)
 
@@ -901,6 +1083,23 @@ type grpcServerHandler struct {
 	logger     logger.Logger
 }
 
+func (h *grpcServerHandler) resolveHandler(groupID string) (RPCHandler, error) {
+	if groupID == "" {
+		if !h.nm.multiGroup && h.rpcHandler != nil {
+			return h.rpcHandler, nil
+		}
+		return nil, status.Error(codes.InvalidArgument, "group_id is required")
+	}
+
+	h.nm.groupMu.RLock()
+	handler, ok := h.nm.groupHandlers[groupID]
+	h.nm.groupMu.RUnlock()
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "unknown raft group: %s", groupID)
+	}
+	return handler, nil
+}
+
 // RequestVote handles incoming RequestVote RPCs.
 func (h *grpcServerHandler) RequestVote(
 	ctx context.Context,
@@ -911,6 +1110,11 @@ func (h *grpcServerHandler) RequestVote(
 		h.logger.Debugw("Rejecting RPC: server shutting down", "rpc", rpc, "from", req.CandidateId)
 		h.nm.metrics.IncCounter("grpc_server_rpc_rejected_total", "rpc", rpc, "reason", "shutdown")
 		return nil, status.Error(codes.Aborted, "server shutting down")
+	}
+
+	handler, err := h.resolveHandler(req.GroupId)
+	if err != nil {
+		return nil, err
 	}
 
 	startTime := h.nm.clock.Now()
@@ -924,11 +1128,12 @@ func (h *grpcServerHandler) RequestVote(
 	}
 
 	h.logger.Debugw("Received RPC", "rpc", rpc,
+		"group_id", req.GroupId,
 		"from", args.CandidateID, "term", args.Term, "is_prevote", args.IsPreVote,
 		"last_log_index", args.LastLogIndex, "last_log_term", args.LastLogTerm)
 	h.nm.metrics.IncCounter("grpc_server_rpc_received_total", "rpc", rpc)
 
-	reply, err := h.rpcHandler.RequestVote(ctx, args)
+	reply, err := handler.RequestVote(ctx, args)
 	latency := h.nm.clock.Since(startTime)
 	h.nm.metrics.ObserveHistogram("grpc_server_rpc_latency_seconds", latency.Seconds(), "rpc", rpc)
 
@@ -1013,6 +1218,11 @@ func (h *grpcServerHandler) AppendEntries(
 		return nil, status.Error(codes.Aborted, "server shutting down")
 	}
 
+	handler, err := h.resolveHandler(req.GroupId)
+	if err != nil {
+		return nil, err
+	}
+
 	startTime := h.nm.clock.Now()
 
 	entries := make([]types.LogEntry, len(req.Entries))
@@ -1058,7 +1268,7 @@ func (h *grpcServerHandler) AppendEntries(
 		)
 	}
 
-	reply, err := h.rpcHandler.AppendEntries(ctx, args)
+	reply, err := handler.AppendEntries(ctx, args)
 	latency := h.nm.clock.Since(startTime)
 	h.nm.metrics.ObserveHistogram(
 		"grpc_server_rpc_latency_seconds",
@@ -1135,6 +1345,11 @@ func (h *grpcServerHandler) InstallSnapshot(
 		return nil, status.Error(codes.Aborted, "server shutting down")
 	}
 
+	handler, err := h.resolveHandler(req.GroupId)
+	if err != nil {
+		return nil, err
+	}
+
 	startTime := h.nm.clock.Now()
 	dataSize := len(req.Data)
 
@@ -1166,7 +1381,7 @@ func (h *grpcServerHandler) InstallSnapshot(
 	h.nm.metrics.IncCounter("grpc_server_rpc_received_total", "rpc", rpc)
 	h.nm.metrics.AddCounter("grpc_server_received_bytes_total", float64(dataSize), "rpc", rpc)
 
-	reply, err := h.rpcHandler.InstallSnapshot(ctx, args)
+	reply, err := handler.InstallSnapshot(ctx, args)
 	latency := h.nm.clock.Since(startTime)
 	h.nm.metrics.ObserveHistogram("grpc_server_rpc_latency_seconds", latency.Seconds(), "rpc", rpc)
 
