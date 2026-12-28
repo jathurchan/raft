@@ -1367,6 +1367,7 @@ type mockLogManager struct {
 	findLastEntryWithTermUnsafeFunc func(ctx context.Context, term types.Term, searchFromHint types.Index) (types.Index, error)
 	restoreFromSnapshotFunc         func(ctx context.Context, meta types.SnapshotMetadata) error
 	restoreFromSnapshotUnsafeFunc   func(ctx context.Context, meta types.SnapshotMetadata) error
+	installSnapshotBoundaryFunc     func(ctx context.Context, meta types.SnapshotMetadata) error
 	getConsistentLastStateFunc      func() (types.Index, types.Term)
 	getFirstIndexFunc               func() types.Index
 	getFirstIndexUnsafeFunc         func() types.Index
@@ -1810,7 +1811,26 @@ func (m *mockLogManager) InstallSnapshotBoundary(
 	ctx context.Context,
 	meta types.SnapshotMetadata,
 ) error {
-	return m.TruncatePrefix(ctx, meta.LastIncludedIndex)
+	if m.installSnapshotBoundaryFunc != nil {
+		return m.installSnapshotBoundaryFunc(ctx, meta)
+	}
+	if err := m.TruncatePrefix(ctx, meta.LastIncludedIndex); err != nil {
+		// When the mock log does not contain the snapshot boundary yet, reset it like
+		// the real logManager.InstallSnapshotBoundary does.
+		if meta.LastIncludedIndex > m.GetLastIndexUnsafe() {
+			m.mu.Lock()
+			m.entries = map[types.Index]types.LogEntry{
+				meta.LastIncludedIndex: {Index: meta.LastIncludedIndex, Term: meta.LastIncludedTerm},
+			}
+			m.firstIndex = meta.LastIncludedIndex
+			m.lastIndex = meta.LastIncludedIndex
+			m.lastTerm = meta.LastIncludedTerm
+			m.mu.Unlock()
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *mockLogManager) RestoreFromSnapshot(

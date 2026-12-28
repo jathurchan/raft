@@ -1389,3 +1389,217 @@ func TestSnapshotManager_HandleInstallSnapshot_PersistErrorDoesNotReplyHigherTer
 	term, _, _ := realSM.GetState()
 	testutil.AssertEqual(t, types.Term(3), term)
 }
+
+type recordingSnapshotStorage struct {
+	*mockStorage
+	onSave func(ctx context.Context, meta types.SnapshotMetadata, data []byte) error
+}
+
+func (r *recordingSnapshotStorage) SaveSnapshot(
+	ctx context.Context,
+	meta types.SnapshotMetadata,
+	data []byte,
+) error {
+	if r.onSave != nil {
+		if err := r.onSave(ctx, meta, data); err != nil {
+			return err
+		}
+	}
+	return r.mockStorage.SaveSnapshot(ctx, meta, data)
+}
+
+type recordingRestoreApplier struct {
+	*mockApplier
+	onRestore func(ctx context.Context, idx types.Index, term types.Term, data []byte) error
+}
+
+func (r *recordingRestoreApplier) RestoreSnapshot(
+	ctx context.Context,
+	idx types.Index,
+	term types.Term,
+	data []byte,
+) error {
+	if r.onRestore != nil {
+		if err := r.onRestore(ctx, idx, term, data); err != nil {
+			return err
+		}
+	}
+	return r.mockApplier.RestoreSnapshot(ctx, idx, term, data)
+}
+
+func TestSnapshotManager_CreateSnapshot_DoesNotOverwriteNewerInstalledSnapshot(t *testing.T) {
+	sm, mockStore, stateMgr, applier, _ := setupSnapshotManager(t)
+	logMgr := sm.logMgr.(*mockLogManager)
+	logMgr.AddEntry(10, 2, []byte("e10"))
+	logMgr.SetState(1, 10, 2)
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+
+	captured := make(chan struct{})
+	release := make(chan struct{})
+	applier.snapshotFunc = func(ctx context.Context) (types.Index, []byte, error) {
+		close(captured)
+		<-release
+		return 10, []byte("snap-10"), nil
+	}
+
+	var savedIndices []types.Index
+	var savedMu sync.Mutex
+	sm.storage = &recordingSnapshotStorage{
+		mockStorage: mockStore,
+		onSave: func(ctx context.Context, meta types.SnapshotMetadata, data []byte) error {
+			savedMu.Lock()
+			savedIndices = append(savedIndices, meta.LastIncludedIndex)
+			savedMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sm.createSnapshot(context.Background())
+	}()
+
+	<-captured
+	// Newer snapshot (20) is installed while createSnapshot holds captured index 10.
+	_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+		Term:              2,
+		LeaderID:          "leader1",
+		LastIncludedIndex: 20,
+		LastIncludedTerm:  2,
+		Data:              []byte("snap-20"),
+	})
+	testutil.RequireNoError(t, err)
+	close(release)
+	<-done
+
+	savedMu.Lock()
+	defer savedMu.Unlock()
+	for _, idx := range savedIndices {
+		testutil.AssertNotEqual(t, types.Index(10), idx, "stale createSnapshot(10) must not overwrite snapshot 20")
+	}
+	testutil.AssertEqual(t, types.Index(20), sm.GetSnapshotMetadata().LastIncludedIndex)
+}
+
+func TestSnapshotManager_HandleInstallSnapshot_ConcurrentRPCsDoNotRewindStateMachine(t *testing.T) {
+	sm, mockStore, stateMgr, applier, _ := setupSnapshotManager(t)
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+
+	snap10InSave := make(chan struct{})
+	snap20Done := make(chan struct{})
+	var blockOnce sync.Once
+	sm.storage = &recordingSnapshotStorage{
+		mockStorage: mockStore,
+		onSave: func(ctx context.Context, meta types.SnapshotMetadata, data []byte) error {
+			if meta.LastIncludedIndex == 10 {
+				blockOnce.Do(func() {
+					close(snap10InSave)
+					select {
+					case <-snap20Done:
+					case <-time.After(150 * time.Millisecond):
+					}
+				})
+			}
+			return nil
+		},
+	}
+
+	var restoredOrder []types.Index
+	var restoreMu sync.Mutex
+	sm.applier = &recordingRestoreApplier{
+		mockApplier: applier,
+		onRestore: func(ctx context.Context, idx types.Index, term types.Term, data []byte) error {
+			restoreMu.Lock()
+			restoredOrder = append(restoredOrder, idx)
+			restoreMu.Unlock()
+			return nil
+		},
+	}
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term:              2,
+			LeaderID:          "leader1",
+			LastIncludedIndex: 10,
+			LastIncludedTerm:  2,
+			Data:              []byte("snap-10"),
+		})
+		errCh1 <- err
+	}()
+
+	<-snap10InSave
+	errCh2 := make(chan error, 1)
+	go func() {
+		defer close(snap20Done)
+		_, err := sm.HandleInstallSnapshot(context.Background(), &types.InstallSnapshotArgs{
+			Term:              2,
+			LeaderID:          "leader1",
+			LastIncludedIndex: 20,
+			LastIncludedTerm:  2,
+			Data:              []byte("snap-20"),
+		})
+		errCh2 <- err
+	}()
+
+	testutil.RequireNoError(t, <-errCh1)
+	testutil.RequireNoError(t, <-errCh2)
+
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	for i, idx := range restoredOrder {
+		if i > 0 && idx < restoredOrder[i-1] {
+			t.Fatalf("state machine rewound: restored order %v", restoredOrder)
+		}
+	}
+	testutil.AssertEqual(t, types.Index(20), sm.GetSnapshotMetadata().LastIncludedIndex)
+}
+
+func TestSnapshotManager_HandleInstallSnapshot_InstallBoundaryErrorNotSwallowedAndAvoidsLivelock(t *testing.T) {
+	sm, _, stateMgr, _, _ := setupSnapshotManager(t)
+	logMgr := sm.logMgr.(*mockLogManager)
+	stateMgr.currentTerm = 2
+	stateMgr.currentRole = types.RoleFollower
+	stateMgr.commitIndex = 5
+	stateMgr.lastApplied = 5
+	logMgr.AddEntry(5, 1, []byte("e5"))
+	logMgr.SetState(1, 5, 1)
+
+	failTruncate := true
+	logMgr.installSnapshotBoundaryFunc = func(ctx context.Context, meta types.SnapshotMetadata) error {
+		if failTruncate {
+			return errors.New("boundary truncate failed")
+		}
+		logMgr.mu.Lock()
+		logMgr.entries = map[types.Index]types.LogEntry{
+			meta.LastIncludedIndex: {Index: meta.LastIncludedIndex, Term: meta.LastIncludedTerm},
+		}
+		logMgr.firstIndex = meta.LastIncludedIndex
+		logMgr.lastIndex = meta.LastIncludedIndex
+		logMgr.lastTerm = meta.LastIncludedTerm
+		logMgr.mu.Unlock()
+		return nil
+	}
+
+	args := &types.InstallSnapshotArgs{
+		Term:              2,
+		LeaderID:          "leader1",
+		LastIncludedIndex: 10,
+		LastIncludedTerm:  2,
+		Data:              []byte("snap-10"),
+	}
+	// First attempt fails on InstallSnapshotBoundary (mock calls TruncatePrefix).
+	_, err := sm.HandleInstallSnapshot(context.Background(), args)
+	testutil.AssertError(t, err, "InstallSnapshot must return error when log boundary alignment fails")
+	testutil.AssertEqual(t, types.Index(5), stateMgr.GetCommitIndex(), "commitIndex must not advance past failed log boundary")
+	testutil.AssertEqual(t, types.Index(0), sm.GetSnapshotMetadata().LastIncludedIndex, "lastSnapshotIndex must not advance past failed log boundary")
+
+	// Retry succeeds instead of being dropped as stale.
+	failTruncate = false
+	_, err = sm.HandleInstallSnapshot(context.Background(), args)
+	testutil.AssertNoError(t, err)
+	testutil.AssertEqual(t, types.Index(10), stateMgr.GetCommitIndex())
+	testutil.AssertEqual(t, types.Index(10), sm.GetSnapshotMetadata().LastIncludedIndex)
+}

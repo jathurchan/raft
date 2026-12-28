@@ -24,6 +24,7 @@ type raftNode struct {
 	id types.NodeID // Node's unique identifier
 
 	mu               *sync.RWMutex // Guards shared state
+	applyMu          *sync.Mutex   // Serializes applyEntries with snapshot RestoreSnapshot
 	isShutdown       *atomic.Bool  // True if node is shutting down
 	isLeader         atomic.Bool   // Cached leadership flag for fast checking
 	applyLoopStarted atomic.Bool   // True once runApplyLoop goroutine has been launched
@@ -668,43 +669,59 @@ func (r *raftNode) applyEntries(entries []types.LogEntry) {
 			return
 		}
 
-		// Empty entries are leader no-ops; client commands are never empty.
-		if len(entry.Command) == 0 {
-			r.stateMgr.UpdateLastApplied(entry.Index)
+		msg, applied := r.applySingleEntry(entry)
+		if !applied {
 			continue
 		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), r.applyEntryTimeout)
-
-		applyStart := r.clock.Now()
-		resultData, opErr := r.applier.Apply(ctx, entry.Index, entry.Command)
-		applyLatency := r.clock.Since(applyStart)
-		cancel()
-
-		r.metrics.ObserveHistogram("raft_apply_entry_latency_seconds", applyLatency.Seconds())
-
-		if opErr != nil {
-			r.logger.Errorw("Failed to apply committed entry to state machine",
-				"index", entry.Index,
-				"term", entry.Term,
-				"error", opErr) // specific error from the lockManager
-			r.metrics.IncCounter("raft_apply_entry_errors_total")
-		}
-
-		r.stateMgr.UpdateLastApplied(entry.Index)
-		r.sendApplyMsg(types.ApplyMsg{
-			CommandValid:       true,
-			Command:            entry.Command,
-			CommandIndex:       entry.Index,
-			CommandTerm:        entry.Term,
-			CommandResultData:  resultData,
-			CommandResultError: opErr,
-		})
-
-		if opErr == nil {
-			r.metrics.IncCounter("raft_apply_entry_success_total")
-		}
+		r.sendApplyMsg(msg)
 	}
+}
+
+func (r *raftNode) applySingleEntry(entry types.LogEntry) (types.ApplyMsg, bool) {
+	if r.applyMu != nil {
+		r.applyMu.Lock()
+		defer r.applyMu.Unlock()
+	}
+
+	if entry.Index <= r.stateMgr.GetLastApplied() {
+		return types.ApplyMsg{}, false
+	}
+
+	// Empty entries are leader no-ops; client commands are never empty.
+	if len(entry.Command) == 0 {
+		r.stateMgr.UpdateLastApplied(entry.Index)
+		return types.ApplyMsg{}, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), r.applyEntryTimeout)
+	applyStart := r.clock.Now()
+	resultData, opErr := r.applier.Apply(ctx, entry.Index, entry.Command)
+	applyLatency := r.clock.Since(applyStart)
+	cancel()
+
+	r.metrics.ObserveHistogram("raft_apply_entry_latency_seconds", applyLatency.Seconds())
+
+	if opErr != nil {
+		r.logger.Errorw("Failed to apply committed entry to state machine",
+			"index", entry.Index,
+			"term", entry.Term,
+			"error", opErr) // specific error from the lockManager
+		r.metrics.IncCounter("raft_apply_entry_errors_total")
+	}
+
+	r.stateMgr.UpdateLastApplied(entry.Index)
+	if opErr == nil {
+		r.metrics.IncCounter("raft_apply_entry_success_total")
+	}
+
+	return types.ApplyMsg{
+		CommandValid:       true,
+		Command:            entry.Command,
+		CommandIndex:       entry.Index,
+		CommandTerm:        entry.Term,
+		CommandResultData:  resultData,
+		CommandResultError: opErr,
+	}, true
 }
 
 // sendApplyMsg safely sends apply notifications to clients.

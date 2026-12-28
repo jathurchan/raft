@@ -116,6 +116,7 @@ type SnapshotManager interface {
 // SnapshotManagerDeps defines the dependencies required to instantiate a SnapshotManager.
 type SnapshotManagerDeps struct {
 	Mu                *sync.RWMutex
+	ApplyMu           *sync.Mutex // Optional: serializes RestoreSnapshot with applyEntries
 	ID                types.NodeID
 	Config            Config
 	Storage           storage.Storage
@@ -175,6 +176,8 @@ type incomingSnapshot struct {
 // snapshotManager is a concrete implementation of the SnapshotManager interface.
 type snapshotManager struct {
 	mu            *sync.RWMutex   // Raft's mutex protecting state fields
+	applyMu       *sync.Mutex     // Serializes RestoreSnapshot with applyEntries
+	installMu     sync.Mutex      // Serializes snapshot creation/installation
 	isShutdown    *atomic.Bool    // Shared flag indicating Raft shutdown
 	snapshotOpsWg *sync.WaitGroup // Wait group for in-flight snapshot operations
 
@@ -213,8 +216,14 @@ func NewSnapshotManager(deps SnapshotManagerDeps) (SnapshotManager, error) {
 		return nil, fmt.Errorf("invalid snapshot manager dependencies: %w", err)
 	}
 
+	applyMu := deps.ApplyMu
+	if applyMu == nil {
+		applyMu = &sync.Mutex{}
+	}
+
 	sm := &snapshotManager{
 		mu:                deps.Mu,
+		applyMu:           applyMu,
 		id:                deps.ID,
 		cfg:               deps.Config,
 		storage:           deps.Storage,
@@ -448,11 +457,21 @@ func (sm *snapshotManager) createSnapshot(ctx context.Context) {
 		return
 	}
 
-	if err := sm.persistSnapshot(ctx, metadata, data); err != nil {
+	sm.installMu.Lock()
+	if sm.isStaleSnapshot(metadata) {
+		sm.installMu.Unlock()
+		sm.logger.Infow("Skipping captured snapshot: a newer snapshot was already installed",
+			"capturedIndex", metadata.LastIncludedIndex,
+			"capturedTerm", metadata.LastIncludedTerm)
 		return
 	}
-
+	if err := sm.persistSnapshot(ctx, metadata, data); err != nil {
+		sm.installMu.Unlock()
+		return
+	}
 	sm.finalizeSnapshot(metadata, data, start)
+	sm.installMu.Unlock()
+
 	sm.maybeTriggerLogCompaction(ctx, metadata)
 	sm.logger.Infow(
 		"Snapshot creation process completed",
@@ -576,8 +595,11 @@ func (sm *snapshotManager) finalizeSnapshot(
 	sm.mu.Lock()
 	prevIndex := sm.lastSnapshotIndex
 	prevTerm := sm.lastSnapshotTerm
-	sm.lastSnapshotIndex = meta.LastIncludedIndex
-	sm.lastSnapshotTerm = meta.LastIncludedTerm
+	if meta.LastIncludedIndex > sm.lastSnapshotIndex ||
+		(meta.LastIncludedIndex == sm.lastSnapshotIndex && meta.LastIncludedTerm > sm.lastSnapshotTerm) {
+		sm.lastSnapshotIndex = meta.LastIncludedIndex
+		sm.lastSnapshotTerm = meta.LastIncludedTerm
+	}
 	sm.mu.Unlock()
 
 	duration := sm.clock.Now().Sub(start)
@@ -763,6 +785,7 @@ func (sm *snapshotManager) processInstallSnapshot(
 	}
 	if sm.isStaleSnapshot(incomingMeta) ||
 		incomingMeta.LastIncludedIndex <= sm.stateMgr.GetCommitIndex() {
+		currMeta := sm.GetSnapshotMetadata()
 		sm.logger.Infow(
 			"Ignoring stale InstallSnapshot RPC: this node already has everything it contains",
 			"receivedIndex",
@@ -770,9 +793,9 @@ func (sm *snapshotManager) processInstallSnapshot(
 			"receivedTerm",
 			incomingMeta.LastIncludedTerm,
 			"currentIndex",
-			sm.lastSnapshotIndex,
+			currMeta.LastIncludedIndex,
 			"currentTerm",
-			sm.lastSnapshotTerm,
+			currMeta.LastIncludedTerm,
 			"from",
 			args.LeaderID,
 		)
@@ -787,8 +810,20 @@ func (sm *snapshotManager) processInstallSnapshot(
 		return reply, nil
 	}
 
+	sm.installMu.Lock()
+	defer sm.installMu.Unlock()
+
+	if sm.isStaleSnapshot(incomingMeta) ||
+		incomingMeta.LastIncludedIndex <= sm.stateMgr.GetCommitIndex() {
+		return reply, nil
+	}
+
 	if err := sm.saveSnapshotToStorage(ctx, incomingMeta, data); err != nil {
 		return nil, fmt.Errorf("failed to save incoming snapshot to storage: %w", err)
+	}
+
+	if err := sm.truncateLogAfterSnapshot(incomingMeta); err != nil {
+		return nil, fmt.Errorf("failed to align log boundary after snapshot: %w", err)
 	}
 
 	if err := sm.restoreSnapshotToStateMachine(ctx, incomingMeta, data); err != nil {
@@ -796,7 +831,6 @@ func (sm *snapshotManager) processInstallSnapshot(
 	}
 
 	sm.updateSnapshotMetadata(incomingMeta)
-	sm.truncateLogAfterSnapshot(ctx, incomingMeta)
 
 	return reply, nil
 }
@@ -944,22 +978,25 @@ func (sm *snapshotManager) restoreSnapshotToStateMachine(
 }
 
 // truncateLogAfterSnapshot aligns the log with a snapshot received from the leader.
+// Uses an independent context so an expiring RPC context cannot leave the log boundary
+// misaligned after the snapshot has been saved.
 func (sm *snapshotManager) truncateLogAfterSnapshot(
-	ctx context.Context,
 	meta types.SnapshotMetadata,
-) {
+) error {
 	if meta.LastIncludedIndex == 0 {
-		return
+		return nil
 	}
 
-	truncateCtx, cancel := context.WithTimeout(ctx, defaultSnapshotLogTruncateTimeout)
+	truncateCtx, cancel := context.WithTimeout(context.Background(), defaultSnapshotLogTruncateTimeout)
 	defer cancel()
 
 	if err := sm.logMgr.InstallSnapshotBoundary(truncateCtx, meta); err != nil {
-		sm.logger.Warnw("Log truncation failed after snapshot installation (best effort)",
+		sm.logger.Errorw("Log truncation failed after snapshot installation",
 			"error", err,
 			"snapshotIndex", meta.LastIncludedIndex)
+		return err
 	}
+	return nil
 }
 
 // SendSnapshot sends the current snapshot to a follower that is lagging too far behind.
@@ -1295,6 +1332,16 @@ func (sm *snapshotManager) restoreSnapshot(
 ) error {
 	if sm.isShutdownOrContextDone(ctx, "restoreSnapshot") {
 		return ErrShuttingDown
+	}
+
+	sm.applyMu.Lock()
+	defer sm.applyMu.Unlock()
+
+	if meta.LastIncludedIndex <= sm.stateMgr.GetLastApplied() {
+		sm.logger.Infow("Skipping stale snapshot restore already covered by lastApplied",
+			"snapshotIndex", meta.LastIncludedIndex,
+			"lastApplied", sm.stateMgr.GetLastApplied())
+		return nil
 	}
 
 	sm.logger.Infow("Restoring state machine from snapshot",

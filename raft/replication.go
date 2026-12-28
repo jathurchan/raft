@@ -216,11 +216,15 @@ type replicationManager struct {
 	peerStates       map[types.NodeID]*types.PeerState // Tracks per-peer replication progress
 	heartbeatElapsed int                               // Ticks since last heartbeat broadcast
 
-	leaderLeaseEnabled  bool                       // Whether leader lease-based reads are enabled
-	leaseExpiry         time.Time                  // Timestamp when the current lease expires
-	leaseDuration       time.Duration              // Duration of the leader lease
-	lastQuorumHeartbeat time.Time                  // Send time of the last heartbeat confirmed by a quorum
-	leaseAcks           map[types.NodeID]time.Time // Latest confirmed heartbeat send time per peer
+	leaderLeaseEnabled   bool                       // Whether leader lease-based reads are enabled
+	leaseExpiry          time.Time                  // Timestamp when the current lease expires
+	leaseTerm            types.Term                 // Term in which the current lease was granted
+	leaseDuration        time.Duration              // Duration of the leader lease
+	electionTicks        int                        // Election timeout ticks used for lease bounds
+	lastTickTime         time.Time                  // Timestamp of previous leader Tick
+	observedTickInterval time.Duration              // Minimum observed tick interval (<= NominalTickInterval)
+	lastQuorumHeartbeat  time.Time                  // Send time of the last heartbeat confirmed by a quorum
+	leaseAcks            map[types.NodeID]time.Time // Latest confirmed heartbeat send time per peer
 
 	readReadyTerm atomic.Uint64 // Latest term known to have committed an entry of its own
 
@@ -290,6 +294,8 @@ func NewReplicationManager(deps ReplicationManagerDeps) (ReplicationManager, err
 			electionTicks = DefaultElectionTickCount
 		}
 
+		rm.electionTicks = electionTicks
+		rm.observedTickInterval = NominalTickInterval
 		rm.leaseDuration = time.Duration(electionTicks) * NominalTickInterval / 2
 
 		rm.logger.Infow("Leader lease enabled",
@@ -324,7 +330,15 @@ func (rm *replicationManager) Tick(ctx context.Context) {
 		return // Only leaders tick for heartbeats
 	}
 
+	now := rm.clock.Now()
 	rm.mu.Lock()
+	if !rm.lastTickTime.IsZero() {
+		if dt := now.Sub(rm.lastTickTime); dt >= time.Millisecond &&
+			(rm.observedTickInterval <= 0 || dt < rm.observedTickInterval) {
+			rm.observedTickInterval = dt
+		}
+	}
+	rm.lastTickTime = now
 	rm.heartbeatElapsed++
 	shouldSendHeartbeat := rm.heartbeatElapsed >= rm.cfg.Options.HeartbeatTickCount
 	if shouldSendHeartbeat {
@@ -379,7 +393,9 @@ func (rm *replicationManager) InitializeLeaderState() {
 
 	// Initialize leader lease if enabled
 	if rm.leaderLeaseEnabled {
+		currentTerm, _, _ := rm.stateMgr.GetStateUnsafe()
 		rm.leaseExpiry = time.Time{} // No lease initially
+		rm.leaseTerm = currentTerm
 		rm.lastQuorumHeartbeat = time.Time{}
 		rm.leaseAcks = make(map[types.NodeID]time.Time)
 	}
@@ -552,7 +568,7 @@ func (rm *replicationManager) SendHeartbeats(ctx context.Context) {
 		return
 	}
 
-	term, role, leaderID := rm.stateMgr.GetStateUnsafe()
+	term, role, leaderID := rm.stateMgr.GetState()
 	if role != types.RoleLeader || leaderID != rm.id {
 		return // Only leaders send heartbeats
 	}
@@ -569,6 +585,11 @@ func (rm *replicationManager) HasValidLease(ctx context.Context) bool {
 
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
+
+	currentTerm, role, leaderID := rm.stateMgr.GetStateUnsafe()
+	if role != types.RoleLeader || leaderID != rm.id || (rm.leaseTerm != 0 && rm.leaseTerm != currentTerm) {
+		return false
+	}
 
 	now := rm.clock.Now()
 	hasValidLease := now.Before(rm.leaseExpiry)
@@ -617,14 +638,21 @@ func (rm *replicationManager) VerifyLeadershipAndGetCommitIndex(
 	successCount := rm.sendHeartbeatsAndCountResponses(ctx, term)
 
 	if successCount >= rm.quorumSize-1 { // -1 because we count ourselves
-		commitIndex := rm.stateMgr.GetCommitIndex()
+		rm.mu.Lock()
+		currentTerm, currentRole, currentLeader := rm.stateMgr.GetStateUnsafe()
+		if currentRole != types.RoleLeader || currentLeader != rm.id || currentTerm != term {
+			rm.leaseExpiry = time.Time{}
+			rm.mu.Unlock()
+			return 0, ErrNotLeader
+		}
+		commitIndex := rm.stateMgr.GetCommitIndexUnsafe()
 
 		// Update lease if enabled
 		if rm.leaderLeaseEnabled {
-			rm.mu.Lock()
+			rm.leaseTerm = term
 			rm.extendLeaderLease(sentAt)
-			rm.mu.Unlock()
 		}
+		rm.mu.Unlock()
 
 		rm.logger.Debugw("Leadership verified with quorum",
 			"successCount", successCount,
@@ -892,18 +920,6 @@ func (rm *replicationManager) HandleAppendEntries(
 			"conflictIndex", conflictIndex,
 			"conflictTerm", conflictTerm,
 			"fromLeader", args.LeaderID)
-
-		// Include match index hint if possible
-		if conflictIndex > 1 {
-			matchCtx, cancel := context.WithTimeout(ctx, defaultTermFetchTimeout)
-			defer cancel()
-			if term, err := rm.logMgr.GetTermUnsafe(matchCtx, conflictIndex-1); err == nil {
-				reply.MatchIndex = conflictIndex - 1
-				rm.logger.Debugw("Providing match index hint",
-					"matchIndex", reply.MatchIndex,
-					"matchTerm", term)
-			}
-		}
 
 		rm.recordAppendEntriesMetrics(args.Entries)
 		return reply, nil
@@ -1312,6 +1328,7 @@ func (rm *replicationManager) replicateToPeerInternal(
 		if accepted && isHeartbeat && reply.Term == term {
 			rm.mu.Lock()
 			if currentTerm, role, _ := rm.stateMgr.GetStateUnsafe(); role == types.RoleLeader && currentTerm == term {
+				rm.leaseTerm = term
 				rm.recordLeaseAck(peerID, startTime)
 			}
 			rm.mu.Unlock()
@@ -1597,6 +1614,7 @@ func (rm *replicationManager) handleAppendReply(
 
 	// Check for higher term
 	if reply.Term > currentTerm {
+		rm.leaseExpiry = time.Time{}
 		rm.logger.Infow("Detected higher term in AppendEntries reply, stepping down",
 			"currentTerm", currentTerm,
 			"replyTerm", reply.Term,
@@ -1755,16 +1773,6 @@ func (rm *replicationManager) handleLogInconsistency(
 			"newNextIndex", peerState.NextIndex)
 	}
 
-	// Update match index if peer provided a hint
-	if reply.MatchIndex > 0 && reply.MatchIndex > peerState.MatchIndex {
-		oldMatchIndex := peerState.MatchIndex
-		peerState.MatchIndex = reply.MatchIndex
-		rm.logger.Debugw("Updated match index from hint",
-			"peerID", peerID,
-			"oldMatchIndex", oldMatchIndex,
-			"newMatchIndex", peerState.MatchIndex)
-	}
-
 	rm.logger.Debugw("Adjusted peer state for log inconsistency",
 		"peerID", peerID,
 		"oldNextIndex", oldNextIndex,
@@ -1816,6 +1824,17 @@ func (rm *replicationManager) recordLeaseAck(peerID types.NodeID, sentAt time.Ti
 	rm.extendLeaderLease(acks[needed-1])
 }
 
+func (rm *replicationManager) effectiveLeaseDurationLocked() time.Duration {
+	d := rm.leaseDuration
+	if rm.electionTicks > 0 && rm.observedTickInterval > 0 {
+		observed := time.Duration(rm.electionTicks) * rm.observedTickInterval / 2
+		if observed < d {
+			d = observed
+		}
+	}
+	return d
+}
+
 // extendLeaderLease extends the lease based on a heartbeat send time confirmed by a quorum.
 // Timing from the send keeps the lease within the period followers will not elect a new leader.
 // Must be called with rm.mu held.
@@ -1824,7 +1843,8 @@ func (rm *replicationManager) extendLeaderLease(sentAt time.Time) {
 		return
 	}
 
-	expiry := sentAt.Add(rm.leaseDuration)
+	leaseDur := rm.effectiveLeaseDurationLocked()
+	expiry := sentAt.Add(leaseDur)
 	if !expiry.After(rm.leaseExpiry) {
 		return
 	}
@@ -1834,7 +1854,7 @@ func (rm *replicationManager) extendLeaderLease(sentAt time.Time) {
 
 	rm.logger.Debugw("Extended leader lease",
 		"leaseExpiry", rm.leaseExpiry,
-		"leaseDuration", rm.leaseDuration)
+		"leaseDuration", leaseDur)
 }
 
 // MaybeAdvanceCommitIndex evaluates and potentially advances the commit index
